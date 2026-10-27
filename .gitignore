@@ -40,3 +40,9 @@ src-tauri/binaries/
 
 # Local runtime data
 speakers.db
+
+# Local test audio and review files (never commit)
+samples/
+
+# Rust crate build output
+crates/**/target/

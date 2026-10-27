@@ -65,10 +65,6 @@
           "path": "$APPDATA/history/**"
         }
       ]
-    },
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [{ "name": "binaries/engine", "sidecar": true, "args": true }]
     }
   ]
 }

@@ -25,13 +25,18 @@ serde_json = "1"
 tauri-plugin-store = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-shell = "2"
+asr-core = { path = "../crates/asr-core" }
+anyhow = "1"
+sha2 = "0.10"
+ureq = "3"
 # "bundled" compiles SQLite from source into the binary - no system SQLite
 # library required, matching the app's no-external-dependencies philosophy.
 # Used only for speaker management (list/rename/delete rows in
 # speakers.db); voiceprint enrollment/matching during transcription still
 # goes through engine/voiceprint.py's own sqlite3 connection as before.
 rusqlite = { version = "0.32", features = ["bundled"] }
+cpal = "0.18.2"
+hound = "3.5.1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -39,5 +44,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
 strip = true
+
+# The speech engine does real numeric work; keep it fast even in `tauri dev` debug builds.
+[profile.dev.package.asr-core]
+opt-level = 3
+[profile.dev.package.ort]
+opt-level = 3

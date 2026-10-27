@@ -1,11 +1,5 @@
-import {
-  BaseDirectory,
-  mkdir,
-  readDir,
-  readTextFile,
-  remove,
-  writeTextFile,
-} from "@tauri-apps/plugin-fs";
+import { invoke } from "@tauri-apps/api/core";
+import { BaseDirectory, mkdir, remove, writeTextFile } from "@tauri-apps/plugin-fs";
 import type { HistoryItem } from "../types";
 
 const HISTORY_DIR = "history";
@@ -22,24 +16,20 @@ export async function saveTranscript(item: HistoryItem): Promise<void> {
 }
 
 export async function listHistory(): Promise<HistoryItem[]> {
-  await ensureHistoryDir();
-  const entries = await readDir(HISTORY_DIR, { baseDir: BaseDirectory.AppData });
+  const files = await invoke<string[]>("read_history");
   const items: HistoryItem[] = [];
-  for (const entry of entries) {
-    if (!entry.name?.endsWith(".json")) continue;
-    const text = await readTextFile(`${HISTORY_DIR}/${entry.name}`, {
-      baseDir: BaseDirectory.AppData,
-    });
-    items.push(JSON.parse(text) as HistoryItem);
+  for (const text of files) {
+    try {
+      items.push(JSON.parse(text) as HistoryItem);
+    } catch {
+      // A damaged file shouldn't hide every other transcript.
+    }
   }
   return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 export async function loadTranscript(id: string): Promise<HistoryItem> {
-  const text = await readTextFile(`${HISTORY_DIR}/${id}.json`, {
-    baseDir: BaseDirectory.AppData,
-  });
-  return JSON.parse(text) as HistoryItem;
+  return JSON.parse(await invoke<string>("read_history_item", { id })) as HistoryItem;
 }
 
 export async function deleteTranscript(id: string): Promise<void> {

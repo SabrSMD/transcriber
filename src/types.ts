@@ -7,6 +7,16 @@ export interface Utterance {
   // "off-screen") - never set by the engine, only ever edited here and
   // carried into the exported .xlsx's NOTES column.
   note?: string;
+  // Voiceprint of this line, produced by the engine. Used to re-label lines from the user's
+  // corrections; absent for very short lines and for transcripts made by older versions.
+  emb?: number[];
+  // True once the user assigned this line to a speaker by hand - treated as ground truth.
+  locked?: boolean;
+  // Recogniser's mean confidence in this line (0..1).
+  conf?: number;
+  // The line's words with start/end seconds and recogniser confidence. Only used while the
+  // line's text still equals these words joined (i.e. it has not been edited).
+  words?: { w: string; s: number; e: number; p: number }[];
 }
 
 export type JobEvent =
@@ -15,17 +25,20 @@ export type JobEvent =
   | { type: "enrolled"; name: string }
   | { type: "error"; message: string };
 
-export type ModelName = "small" | "medium" | "large-v2";
+// "standard" = int8-quantized speech model (~225 MB); "maximum" = full precision (~885 MB).
+export type ModelName = "standard" | "maximum";
 export type ThemeMode = "dark" | "light";
 
-// "" means auto-detect; any other value is an ISO 639-1 code from
-// src/lib/languages.ts (only languages whisperx has an alignment model for).
+// ISO 639-1 code from src/lib/languages.ts (the languages the built-in engine supports).
 export type LanguageCode = string;
 
 export interface Settings {
-  hfToken: string;
   model: ModelName;
   language: LanguageCode;
+  // Number of speakers to look for; 0 = estimate automatically.
+  speakers: number;
+  // Names and terms to listen for (one per line); helps the Russian engine spell them right.
+  vocabulary: string;
   theme: ThemeMode;
 }
 
@@ -51,7 +64,11 @@ export interface TranscribeJob {
   fileName: string;
   model: ModelName;
   language: LanguageCode;
+  speakers: number;
+  vocabulary: string[];
   status: JobStatus;
+  // The finished transcript, kept in memory so "View" never depends on re-reading it from disk.
+  result?: HistoryItem;
   progress: { pct: number; message: string } | null;
   seenStages: number[];
   error: string | null;

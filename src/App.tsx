@@ -30,9 +30,16 @@ import {
   listSpeakers,
   renameSpeakerGlobal,
   transcribeVideo,
+  downloadUrl,
+  cancelDownload,
+  listAudioInputs,
+  startRecording,
+  stopRecording,
+  type AudioInput,
 } from "./lib/ipc";
 import { exportToXlsx, formatTimecode } from "./lib/xlsxExport";
 import { exportToSrt, exportToVtt } from "./lib/subtitleExport";
+import { exportToCsv, exportToDocx, exportToHtml, exportToJson, exportToTxt } from "./lib/documentExport";
 import { deleteTranscript, listHistory, loadTranscript, saveTranscript } from "./lib/history";
 import { getSettings, saveSettings } from "./lib/store";
 import { SPEAKER_BADGE_TEXT, colorForSpeaker, initials } from "./lib/speakerColor";
@@ -46,22 +53,47 @@ import type {
   Utterance,
 } from "./types";
 import { LANGUAGES } from "./lib/languages";
+import { relabelFromCorrections } from "./lib/relabel";
 
 type View = "transcribe" | "jobs" | "history" | "speakers" | "settings";
 
-const MODELS: ModelName[] = ["small", "medium", "large-v2"];
+const MODELS: ModelName[] = ["standard", "maximum"];
+const MODEL_LABEL: Record<ModelName, string> = {
+  standard: "Standard (225 MB)",
+  maximum: "Maximum accuracy (885 MB)",
+};
 const BADGE_TEXT = `#${SPEAKER_BADGE_TEXT}`;
+
+// Words the recogniser was unsure of get a highlight: 2 = "check this" (p < 0.5), 1 = "maybe".
+// Returns null when there is nothing to show or the text no longer matches the recognised
+// words (the user edited the line).
+function uncertainSegments(u: Utterance): { text: string; level: 0 | 1 | 2 }[] | null {
+  if (!u.words || u.words.length === 0) return null;
+  if (u.words.map((w) => w.w).join(" ") !== u.text) return null;
+  const level = (p: number): 0 | 1 | 2 => (p < 0.5 ? 2 : p < 0.65 ? 1 : 0);
+  if (!u.words.some((w) => level(w.p) > 0)) return null;
+  const segments: { text: string; level: 0 | 1 | 2 }[] = [];
+  u.words.forEach((w, i) => {
+    segments.push({ text: i === 0 ? w.w : ` ${w.w}`, level: level(w.p) });
+  });
+  return segments;
+}
 
 function fileNameFromPath(path: string): string {
   return path.split(/[/\\]/).pop() ?? path;
 }
 
-type ExportFormat = "xlsx" | "srt" | "vtt";
+type ExportFormat = "xlsx" | "docx" | "html" | "txt" | "srt" | "vtt" | "csv" | "json";
 
 const EXPORT_FORMAT_LABEL: Record<ExportFormat, string> = {
   xlsx: "Excel cue sheet (.xlsx)",
+  docx: "Word document (.docx)",
+  html: "Web page (.html, print to PDF)",
+  txt: "Plain text (.txt)",
   srt: "Subtitles (.srt)",
   vtt: "Subtitles (.vtt)",
+  csv: "Spreadsheet data (.csv)",
+  json: "Data (.json)",
 };
 
 async function buildExport(
@@ -76,6 +108,22 @@ async function buildExport(
         filterName: "Excel Workbook",
         extension: "xlsx",
       };
+    case "docx": {
+      const title = fileNameFromPath(audioPath).replace(/\.[^.]+$/, "");
+      return { blob: await exportToDocx(utterances, title), filterName: "Word Document", extension: "docx" };
+    }
+    case "html": {
+      const title = fileNameFromPath(audioPath).replace(/\.[^.]+$/, "");
+      return { blob: exportToHtml(utterances, title), filterName: "Web Page", extension: "html" };
+    }
+    case "txt":
+      return { blob: exportToTxt(utterances), filterName: "Text File", extension: "txt" };
+    case "csv":
+      return { blob: exportToCsv(utterances), filterName: "CSV Spreadsheet", extension: "csv" };
+    case "json": {
+      const title = fileNameFromPath(audioPath).replace(/\.[^.]+$/, "");
+      return { blob: exportToJson(utterances, title), filterName: "JSON Data", extension: "json" };
+    }
     case "srt":
       return { blob: exportToSrt(utterances), filterName: "SubRip Subtitles", extension: "srt" };
     case "vtt":
@@ -379,17 +427,34 @@ function TranscriptView({
                     )}
                   </div>
                   {editable && onTextChange ? (
-                    <AutoResizeTextarea
-                      className="turn-text"
-                      value={u.text}
-                      onChange={(text) => onTextChange(index, text)}
-                      inputRef={(el) => {
-                        textareaRefs.current[index] = el;
-                      }}
-                    />
+                    <div className="turn-text-wrap">
+                      {uncertainSegments(u) && (
+                        <div className="turn-text-backdrop" aria-hidden="true">
+                          {uncertainSegments(u)!.map((seg, k) => (
+                            <span key={k} className={seg.level ? `uncertain-${seg.level}` : undefined}>
+                              {seg.text}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <AutoResizeTextarea
+                        className="turn-text"
+                        value={u.text}
+                        onChange={(text) => onTextChange(index, text)}
+                        inputRef={(el) => {
+                          textareaRefs.current[index] = el;
+                        }}
+                      />
+                    </div>
                   ) : (
                     <div className="turn-text" style={{ cursor: "default" }}>
-                      {u.text}
+                      {uncertainSegments(u)
+                        ? uncertainSegments(u)!.map((seg, k) => (
+                            <span key={k} className={seg.level ? `uncertain-${seg.level}` : undefined}>
+                              {seg.text}
+                            </span>
+                          ))
+                        : u.text}
                     </div>
                   )}
                   {editable && hasNote && (
@@ -430,6 +495,7 @@ export default function App() {
   // One job runs at a time (matches the single RunningJob pid the Rust side
   // tracks); others wait as "queued" - see the scheduling effect below.
   const [jobs, setJobs] = useState<TranscribeJob[]>([]);
+  const [jobsNotice, setJobsNotice] = useState<string | null>(null);
   const jobUnlistenRef = useRef<(() => void) | undefined>(undefined);
   const startingJobRef = useRef<string | null>(null);
 
@@ -438,13 +504,21 @@ export default function App() {
     setView("transcribe");
   }
 
-  function enqueueJobs(paths: string[], model: ModelName, language: LanguageCode) {
+  function enqueueJobs(
+    paths: string[],
+    model: ModelName,
+    language: LanguageCode,
+    speakers: number,
+    vocabulary: string[]
+  ) {
     const newJobs: TranscribeJob[] = paths.map((audioPath) => ({
       id: crypto.randomUUID(),
       audioPath,
       fileName: fileNameFromPath(audioPath),
       model,
       language,
+      speakers,
+      vocabulary,
       status: "queued",
       progress: null,
       seenStages: [],
@@ -473,8 +547,12 @@ export default function App() {
   }
 
   async function openJobResult(job: TranscribeJob) {
-    const item = await loadTranscript(job.id);
-    openHistoryItemInTranscribeTab(item);
+    setJobsNotice(null);
+    try {
+      openHistoryItemInTranscribeTab(job.result ?? (await loadTranscript(job.id)));
+    } catch (err) {
+      setJobsNotice(`Could not open this transcript: ${String(err)}`);
+    }
   }
 
   // Advances the queue: if nothing is running and something is queued,
@@ -496,7 +574,7 @@ export default function App() {
     updateJob(next.id, { status: "running", progress: { pct: 0, message: "Starting..." } });
     void transcribeVideo(
       next.audioPath,
-      { hfToken: settings.hfToken, model: next.model, dbPath, language: next.language },
+      { model: next.model, language: next.language, speakers: next.speakers, vocabulary: next.vocabulary },
       async (event: JobEvent) => {
         if (event.type === "status") {
           setJobs((prev) =>
@@ -529,7 +607,7 @@ export default function App() {
             utterances: event.data,
           };
           await saveTranscript(item);
-          updateJob(next.id, { status: "done", progress: { pct: 100, message: "Done" } });
+          updateJob(next.id, { status: "done", progress: { pct: 100, message: "Done" }, result: item });
         } else if (event.type === "error") {
           jobUnlistenRef.current?.();
           jobUnlistenRef.current = undefined;
@@ -624,7 +702,7 @@ export default function App() {
           />
         )}
         {view === "jobs" && (
-          <JobsTab jobs={jobs} onCancel={cancelJobById} onViewResult={openJobResult} />
+          <JobsTab jobs={jobs} notice={jobsNotice} onCancel={cancelJobById} onViewResult={openJobResult} />
         )}
         {view === "history" && <HistoryTab onOpenItem={openHistoryItemInTranscribeTab} />}
         {view === "speakers" && <SpeakersTab dbPath={dbPath} />}
@@ -691,7 +769,13 @@ function TranscribeTab({
   onSettingsChange: (settings: Settings) => void;
   initialItem?: HistoryItem | null;
   onInitialItemConsumed?: () => void;
-  onEnqueue: (paths: string[], model: ModelName, language: LanguageCode) => void;
+  onEnqueue: (
+    paths: string[],
+    model: ModelName,
+    language: LanguageCode,
+    speakers: number,
+    vocabulary: string[]
+  ) => void;
 }) {
   // Files picked/dropped but not yet queued - separate from `selectedFile`
   // below, which is the single source file behind whatever *already-
@@ -699,11 +783,63 @@ function TranscribeTab({
   // lives in App-level job state (see the Jobs tab), not here - this
   // component no longer runs a job itself, only starts one.
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  const [urlInput, setUrlInput] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importStatus, setImportStatus] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const [cookieBrowser, setCookieBrowser] = useState("");
+  const [inputs, setInputs] = useState<AudioInput[]>([]);
+  const [inputId, setInputId] = useState("");
+  const [recording, setRecording] = useState(false);
+  const [recordElapsed, setRecordElapsed] = useState(0);
+  const [recordLevel, setRecordLevel] = useState(0);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const recordUnlistenRef = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => {
+    listAudioInputs()
+      .then((list) => {
+        setInputs(list);
+        setInputId((current) => current || (list[0]?.id ?? ""));
+      })
+      .catch(() => setInputs([]));
+    return () => recordUnlistenRef.current?.();
+  }, []);
+
+  async function toggleRecording() {
+    setRecordError(null);
+    if (!recording) {
+      try {
+        setRecordElapsed(0);
+        setRecordLevel(0);
+        recordUnlistenRef.current = await startRecording(inputId, (elapsed, level) => {
+          setRecordElapsed(elapsed);
+          setRecordLevel(level);
+        });
+        setRecording(true);
+      } catch (err) {
+        setRecordError(String(err));
+      }
+      return;
+    }
+    try {
+      const path = await stopRecording();
+      setSelectedFiles((prev) => [...prev, path]);
+    } catch (err) {
+      setRecordError(String(err));
+    } finally {
+      recordUnlistenRef.current?.();
+      recordUnlistenRef.current = undefined;
+      setRecording(false);
+      setRecordLevel(0);
+    }
+  }
   const [dragging, setDragging] = useState(false);
 
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [utterances, setUtterances] = useState<Utterance[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [reassignIndex, setReassignIndex] = useState<number | null>(null);
   const [search, setSearch] = useState("");
@@ -784,9 +920,31 @@ function TranscribeTab({
     else if (typeof paths === "string") setSelectedFiles([paths]);
   }
 
+  async function importFromUrl() {
+    const link = urlInput.trim();
+    if (!link || importing) return;
+    setImporting(true);
+    setImportStatus("Connecting...");
+    setImportError(null);
+    try {
+      const path = await downloadUrl(link, cookieBrowser, (_pct, message) => setImportStatus(message));
+      setSelectedFiles((prev) => [...prev, path]);
+      setUrlInput("");
+    } catch (err) {
+      const message = String(err);
+      if (!/cancelled/i.test(message)) setImportError(message);
+    } finally {
+      setImporting(false);
+    }
+  }
+
   function startQueue() {
     if (selectedFiles.length === 0) return;
-    onEnqueue(selectedFiles, settings.model, settings.language);
+    const vocabulary = settings.vocabulary
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    onEnqueue(selectedFiles, settings.model, settings.language, settings.speakers, vocabulary);
     setSelectedFiles([]);
   }
 
@@ -822,11 +980,27 @@ function TranscribeTab({
     });
   }
 
+  function relabelFromEdits() {
+    if (!utterances) return;
+    const result = relabelFromCorrections(utterances);
+    if (!result) {
+      setNotice("Assign a few lines to the right speaker first (the speaker badge on a line), then re-label.");
+      return;
+    }
+    setNotice(
+      result.changed === 0
+        ? "Nothing to change - the other lines already match your corrections."
+        : `Re-labelled ${result.changed} line${result.changed === 1 ? "" : "s"} using your corrections.`
+    );
+    setUtterances(result.next);
+    void persist(result.next);
+  }
+
   function reassignLine(index: number, newSpeaker: string) {
     setUtterances((prev) => {
       if (!prev) return prev;
       const next = [...prev];
-      next[index] = { ...next[index], speaker: newSpeaker };
+      next[index] = { ...next[index], speaker: newSpeaker, locked: true };
       void persist(next);
       return next;
     });
@@ -858,8 +1032,8 @@ function TranscribeTab({
       if (clamped === 0 || clamped === u.text.length) return prev;
       const ratio = clamped / u.text.length;
       const mid = u.start + (u.end - u.start) * ratio;
-      const first: Utterance = { ...u, text: u.text.slice(0, clamped).trim(), end: mid };
-      const second: Utterance = { ...u, text: u.text.slice(clamped).trim(), start: mid, note: undefined };
+      const first: Utterance = { ...u, text: u.text.slice(0, clamped).trim(), end: mid, emb: undefined };
+      const second: Utterance = { ...u, text: u.text.slice(clamped).trim(), start: mid, note: undefined, emb: undefined };
       const next = [...prev.slice(0, index), first, second, ...prev.slice(index + 1)];
       void persist(next);
       return next;
@@ -1006,22 +1180,80 @@ function TranscribeTab({
                   : `${selectedFiles.length} files selected`}
             </div>
           </div>
+          <div className="url-import">
+            <input
+              className="url-input"
+              type="url"
+              placeholder="...or paste a link to a video or audio page"
+              value={urlInput}
+              disabled={importing}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void importFromUrl()}
+            />
+            {importing ? (
+              <button className="btn secondary" onClick={() => void cancelDownload()}>
+                Cancel
+              </button>
+            ) : (
+              <button className="btn secondary" disabled={!urlInput.trim()} onClick={() => void importFromUrl()}>
+                Get audio
+              </button>
+            )}
+          </div>
+          {importing && <div className="url-status">{importStatus}</div>}
+          {importError && <div className="url-status url-error">{importError}</div>}
+          {importError && /sign in|log in|cookie/i.test(importError) && (
+            <div className="url-status">
+              This site wants a signed-in visitor. You can let the downloader use the login saved in your browser (it
+              reads that browser's cookies on this computer; nothing is sent anywhere except to the site itself):{" "}
+              <select
+                className="settings-select language-picker-select"
+                value={cookieBrowser}
+                onChange={(e) => setCookieBrowser(e.target.value)}
+              >
+                <option value="">Don't use a browser login</option>
+                <option value="firefox">Firefox</option>
+                <option value="edge">Microsoft Edge</option>
+                <option value="chrome">Google Chrome</option>
+                <option value="brave">Brave</option>
+              </select>{" "}
+              then press "Get audio" again.
+              {/could not copy|cookie database|decrypt/i.test(importError) && (
+                <>
+                  {" "}
+                  Chrome and Edge lock their login data while open, and newer versions encrypt it so other programs
+                  can't read it; Firefox works best. For Chrome or Edge, close every window of the browser first.
+                </>
+              )}
+            </div>
+          )}
+          {inputs.length > 0 && (
+            <div className="url-import">
+              <select
+                className="settings-select url-input"
+                value={inputId}
+                disabled={recording}
+                onChange={(e) => setInputId(e.target.value)}
+              >
+                {inputs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+              <button className={`btn ${recording ? "danger" : "secondary"}`} onClick={() => void toggleRecording()}>
+                {recording ? `Stop (${formatTimecode(recordElapsed)})` : "Record"}
+              </button>
+            </div>
+          )}
+          {recording && (
+            <div className="record-meter">
+              <div className="record-meter-fill" style={{ width: `${Math.round(recordLevel * 100)}%` }} />
+            </div>
+          )}
+          {recordError && <div className="url-status url-error">{recordError}</div>}
           {selectedFiles.length > 0 && (
             <>
-              <div className="model-picker">
-                <span className="model-picker-label">Model</span>
-                <div className="theme-toggle">
-                  {MODELS.map((m) => (
-                    <button
-                      key={m}
-                      className={settings.model === m ? "active" : ""}
-                      onClick={() => onSettingsChange({ ...settings, model: m })}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              </div>
               <div className="model-picker">
                 <span className="model-picker-label">Language</span>
                 <select
@@ -1029,7 +1261,6 @@ function TranscribeTab({
                   value={settings.language}
                   onChange={(e) => onSettingsChange({ ...settings, language: e.target.value })}
                 >
-                  <option value="">Auto-detect</option>
                   {LANGUAGES.map((l) => (
                     <option key={l.code} value={l.code}>
                       {l.name}
@@ -1037,6 +1268,54 @@ function TranscribeTab({
                   ))}
                 </select>
               </div>
+              {settings.language === "ru" ? (
+                <div className="model-picker">
+                  <span className="model-picker-label">Model</span>
+                  <div className="theme-toggle">
+                    {MODELS.map((m) => (
+                      <button
+                        key={m}
+                        className={settings.model === m ? "active" : ""}
+                        onClick={() => onSettingsChange({ ...settings, model: m })}
+                      >
+                        {MODEL_LABEL[m]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="model-picker">
+                  <span className="model-picker-label">Model</span>
+                  <span className="model-picker-note">Parakeet v3 (670 MB, downloaded once)</span>
+                </div>
+              )}
+              <div className="model-picker">
+                <span className="model-picker-label">Speakers</span>
+                <select
+                  className="settings-select language-picker-select"
+                  value={settings.speakers}
+                  onChange={(e) => onSettingsChange({ ...settings, speakers: Number(e.target.value) })}
+                >
+                  <option value={0}>Auto-detect</option>
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                    <option key={n} value={n}>
+                      {n} {n === 1 ? "speaker" : "speakers"}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {settings.language === "ru" && (
+                <div className="model-picker">
+                  <span className="model-picker-label">Names to listen for (optional)</span>
+                  <textarea
+                    className="settings-select vocabulary-input"
+                    rows={3}
+                    placeholder={"One per line, e.g.\nВару\nФеликс"}
+                    value={settings.vocabulary}
+                    onChange={(e) => onSettingsChange({ ...settings, vocabulary: e.target.value })}
+                  />
+                </div>
+              )}
               <div className="dropzone-file">
                 <button className="btn" onClick={startQueue}>
                   {selectedFiles.length > 1 ? `Queue ${selectedFiles.length} files` : "Transcribe"}
@@ -1084,6 +1363,15 @@ function TranscribeTab({
               </button>
             )}
           </div>
+          {allUtterances.some((u) => u.emb?.length) && (
+            <button
+              className="btn secondary"
+              onClick={relabelFromEdits}
+              title="Use the lines you assigned by hand to fix the speakers on the rest"
+            >
+              <Users size={14} /> Re-label from my corrections
+            </button>
+          )}
           <div style={{ position: "relative" }}>
             <button
               className="icon-btn"
@@ -1127,6 +1415,18 @@ function TranscribeTab({
             className="icon-btn"
             style={{ width: 20, height: 20, border: "none", flexShrink: 0 }}
             onClick={() => setError(null)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="info-banner" style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+          <span>{notice}</span>
+          <button
+            className="icon-btn"
+            style={{ width: 20, height: 20, border: "none", flexShrink: 0 }}
+            onClick={() => setNotice(null)}
           >
             <X size={12} />
           </button>
@@ -1210,10 +1510,12 @@ const JOB_STATUS_LABEL: Record<TranscribeJob["status"], string> = {
 
 function JobsTab({
   jobs,
+  notice,
   onCancel,
   onViewResult,
 }: {
   jobs: TranscribeJob[];
+  notice: string | null;
   onCancel: (id: string) => void;
   onViewResult: (job: TranscribeJob) => void;
 }) {
@@ -1236,6 +1538,7 @@ function JobsTab({
 
   return (
     <div className="main-content">
+      {notice && <div className="url-status url-error">{notice}</div>}
       <div className="jobs-list">
         {[...active, ...finished].map((job) => (
           <JobRow key={job.id} job={job} onCancel={onCancel} onViewResult={onViewResult} />
@@ -1260,7 +1563,7 @@ function JobRow({
         <div className="job-row-top">
           <span className="job-row-name">{job.fileName}</span>
           <span className={`job-status job-status-${job.status}`}>{JOB_STATUS_LABEL[job.status]}</span>
-          <span className="job-row-model">{job.model}</span>
+          <span className="job-row-model">{MODEL_LABEL[job.model] ?? job.model}</span>
         </div>
         {job.status === "running" && job.progress && (
           <>
@@ -1305,10 +1608,13 @@ function firstMatch(item: HistoryItem, q: string): Utterance | null {
 
 function HistoryTab({ onOpenItem }: { onOpenItem: (item: HistoryItem) => void }) {
   const [items, setItems] = useState<HistoryItem[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
 
   useEffect(() => {
-    listHistory().then(setItems);
+    listHistory()
+      .then(setItems)
+      .catch((err) => setLoadError(`Could not load your history: ${String(err)}`));
   }, []);
 
   async function handleDelete(id: string) {
@@ -1347,6 +1653,7 @@ function HistoryTab({ onOpenItem }: { onOpenItem: (item: HistoryItem) => void })
       </div>
       <div className="main-content">
         <div className="history-list">
+          {loadError && <div className="url-status url-error">{loadError}</div>}
           {items?.length === 0 && <div className="history-empty">No transcripts yet.</div>}
           {q && visible?.length === 0 && (
             <div className="history-empty">No transcripts match "{search}".</div>
@@ -1502,20 +1809,6 @@ function SettingsTab({
 }) {
   return (
     <div>
-      <div className="settings-card">
-        <div className="settings-card-title">Hugging Face token</div>
-        <div className="settings-card-hint">
-          Needed once to download the speaker-diarization model. Stored locally, never sent
-          anywhere else.
-        </div>
-        <input
-          className="settings-input"
-          type="password"
-          value={settings.hfToken}
-          onChange={(e) => onChange({ ...settings, hfToken: e.target.value })}
-          placeholder="hf_..."
-        />
-      </div>
       <div className="settings-card">
         <div className="settings-card-title">Appearance</div>
         <div className="settings-card-hint">Switch between dark and light.</div>

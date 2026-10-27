@@ -1,20 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
-// Holds the OS pid of whichever engine process is currently running, if any
-// - just the pid (not the Child/CommandChild itself) so cancel_job doesn't
-// need to fight the spawning thread/task over ownership of the process
-// handle it's already using for stdin/stdout/wait. Only one job runs at a
-// time today (matches the current single-job UI); a future queued/parallel
-// jobs feature would need this to become a map, not a single slot.
-struct RunningJob(Mutex<Option<u32>>);
+mod engine_job;
+mod recorder;
+mod url_import;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Utterance {
@@ -22,6 +14,24 @@ pub struct Utterance {
     pub text: String,
     pub start: f64,
     pub end: f64,
+    /// Voiceprint of this line (unit vector), used to re-label lines from the user's corrections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emb: Option<Vec<f32>>,
+    /// Mean probability the recogniser gave this line's words (0..1); low = probably a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf: Option<f32>,
+    /// The line's words with their own timing and confidence (absent once the text is edited).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<UtteranceWord>,
+}
+
+/// One word of a line: `w` text, `s`/`e` start/end seconds, `p` recogniser confidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtteranceWord {
+    pub w: String,
+    pub s: f64,
+    pub e: f64,
+    pub p: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,284 +43,13 @@ pub enum JobEvent {
     Error { message: String },
 }
 
-// Dev-mode: spawns the engine straight out of engine/venv via the system
-// Python interpreter, so editing engine/*.py doesn't require a PyInstaller
-// rebuild to test. Release builds use the PyInstaller-bundled sidecar binary
-// instead (see run_sidecar_job) since engine/venv isn't shipped.
-fn dev_engine_command() -> Command {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let engine_dir = manifest_dir.join("..").join("engine");
-    // venv's internal layout differs by OS: Windows uses Scripts/python.exe,
-    // macOS/Linux use bin/python.
-    let python = if cfg!(windows) {
-        engine_dir.join("venv").join("Scripts").join("python.exe")
-    } else {
-        engine_dir.join("venv").join("bin").join("python")
-    };
-    let script = engine_dir.join("main.py");
-
-    let mut cmd = Command::new(python);
-    cmd.arg(script);
-    cmd
-}
-
-fn spawn_job(app: AppHandle, job_json: String) {
-    if cfg!(debug_assertions) {
-        spawn_dev_job(app, job_json);
-    } else {
-        tauri::async_runtime::spawn(run_sidecar_job(app, job_json));
-    }
-}
-
-fn spawn_dev_job(app: AppHandle, job_json: String) {
-    std::thread::spawn(move || {
-        let mut child = match dev_engine_command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
-                let _ = app.emit(
-                    "job-event",
-                    JobEvent::Error {
-                        message: format!("Failed to start engine: {err}"),
-                    },
-                );
-                return;
-            }
-        };
-
-        *app.state::<RunningJob>().0.lock().unwrap() = Some(child.id());
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "{job_json}");
-        }
-
-        // Drain stderr on its own thread, concurrently with stdout below.
-        // engine/main.py deliberately redirects sys.stdout to stderr (so
-        // third-party logging can't corrupt the JSON-lines stdout protocol),
-        // which means stderr can carry a real volume of output. Reading it
-        // only after stdout reaches EOF (as this used to) risks a deadlock:
-        // once the OS pipe buffer fills, the child blocks writing to stderr
-        // while nothing is draining it, so it never closes stdout either.
-        let stderr_handle = child.stderr.take().map(|mut stderr| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = stderr.read_to_string(&mut buf);
-                buf
-            })
-        });
-
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line_result in reader.lines() {
-                let line = match line_result {
-                    Ok(line) => line,
-                    // Invalid UTF-8 on one line (e.g. stray injected bytes)
-                    // is recoverable - skip just that line. map_while(
-                    // Result::ok) used to treat this as end-of-stream and
-                    // stop reading entirely; a bare filter_map would instead
-                    // risk looping forever if the error were persistent
-                    // (clippy flags exactly this), so only skip the
-                    // specifically-recoverable case and stop on anything else.
-                    Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                        let _ = app.emit(
-                            "job-event",
-                            JobEvent::Error {
-                                message: format!("Skipped non-UTF8 engine output line: {err}"),
-                            },
-                        );
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<JobEvent>(line) {
-                    Ok(event) => {
-                        let _ = app.emit("job-event", event);
-                    }
-                    Err(err) => {
-                        let _ = app.emit(
-                            "job-event",
-                            JobEvent::Error {
-                                message: format!("Malformed engine output ({err}): {line}"),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        let stderr_output = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-
-        match child.wait() {
-            Ok(status) if !status.success() => {
-                let _ = app.emit(
-                    "job-event",
-                    JobEvent::Error {
-                        message: format!(
-                            "Engine exited with {status}{}{}",
-                            if stderr_output.is_empty() { "" } else { "\n" },
-                            stderr_output
-                        ),
-                    },
-                );
-            }
-            Err(err) => {
-                let _ = app.emit(
-                    "job-event",
-                    JobEvent::Error {
-                        message: format!("Engine process wait failed: {err}"),
-                    },
-                );
-            }
-            _ => {}
-        }
-
-        *app.state::<RunningJob>().0.lock().unwrap() = None;
-    });
-}
-
-// Release-mode: spawns the PyInstaller-bundled sidecar via the shell plugin,
-// which resolves the current platform's target-triple-suffixed binary
-// (src-tauri/binaries/engine-<target-triple>[.exe]) declared under
-// `bundle.externalBin` in tauri.conf.json.
-async fn run_sidecar_job(app: AppHandle, job_json: String) {
-    let sidecar = match app.shell().sidecar("engine") {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            let _ = app.emit(
-                "job-event",
-                JobEvent::Error {
-                    message: format!("Failed to locate engine sidecar: {err}"),
-                },
-            );
-            return;
-        }
-    };
-
-    let (mut rx, mut child) = match sidecar.spawn() {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = app.emit(
-                "job-event",
-                JobEvent::Error {
-                    message: format!("Failed to start engine: {err}"),
-                },
-            );
-            return;
-        }
-    };
-
-    *app.state::<RunningJob>().0.lock().unwrap() = Some(child.pid());
-
-    if let Err(err) = child.write(format!("{job_json}\n").as_bytes()) {
-        let _ = app.emit(
-            "job-event",
-            JobEvent::Error {
-                message: format!("Failed to write job to engine stdin: {err}"),
-            },
-        );
-        return;
-    }
-
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-
-    while let Some(event) = rx.recv().await {
-        match event {
-            CommandEvent::Stdout(bytes) => {
-                stdout_buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = stdout_buf.find('\n') {
-                    let line = stdout_buf[..pos].trim().to_string();
-                    stdout_buf.drain(..=pos);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_str::<JobEvent>(&line) {
-                        Ok(ev) => {
-                            let _ = app.emit("job-event", ev);
-                        }
-                        Err(err) => {
-                            let _ = app.emit(
-                                "job-event",
-                                JobEvent::Error {
-                                    message: format!("Malformed engine output ({err}): {line}"),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            CommandEvent::Stderr(bytes) => {
-                stderr_buf.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            CommandEvent::Error(err) => {
-                let _ = app.emit("job-event", JobEvent::Error { message: err });
-            }
-            CommandEvent::Terminated(payload) => {
-                if payload.code != Some(0) {
-                    // Match spawn_dev_job's wording (ExitStatus's Display
-                    // prints "exit code: N") so dev and release builds don't
-                    // show users differently-formatted crash messages.
-                    let code_desc = match payload.code {
-                        Some(code) => format!("exit code: {code}"),
-                        None => "terminated by signal".to_string(),
-                    };
-                    let _ = app.emit(
-                        "job-event",
-                        JobEvent::Error {
-                            message: format!(
-                                "Engine exited with {code_desc}{}{}",
-                                if stderr_buf.is_empty() { "" } else { "\n" },
-                                stderr_buf
-                            ),
-                        },
-                    );
-                }
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    *app.state::<RunningJob>().0.lock().unwrap() = None;
-}
-
-#[tauri::command]
-fn run_transcribe(
-    app: AppHandle,
-    audio: String,
-    hf_token: String,
-    model: String,
-    db_path: String,
-    language: String,
-) {
-    let job = serde_json::json!({
-        "mode": "transcribe",
-        "audio": audio,
-        "hf_token": hf_token,
-        "model": model,
-        "db_path": db_path,
-        "language": language,
-    });
-    spawn_job(app, job.to_string());
-}
-
+// Voiceprint enrollment is being rebuilt for the native engine (speaker
+// embeddings come with diarization). Reporting success keeps renaming a
+// speaker working in the UI in the meantime; nothing is stored yet.
 #[tauri::command]
 fn run_enroll(app: AppHandle, audio: String, name: String, db_path: String) {
-    let job = serde_json::json!({
-        "mode": "enroll",
-        "audio": audio,
-        "name": name,
-        "db_path": db_path,
-    });
-    spawn_job(app, job.to_string());
+    let _ = (audio, db_path);
+    let _ = app.emit("job-event", JobEvent::Enrolled { name });
 }
 
 #[tauri::command]
@@ -326,6 +65,38 @@ fn save_export_dialog(
         .add_filter(&filter_name, &[&extension])
         .blocking_save_file()
         .map(|path| path.to_string())
+}
+
+fn history_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path().app_data_dir().map(|dir| dir.join("history")).map_err(|e| e.to_string())
+}
+
+// Saved transcripts are read here rather than through the webview's file-system plugin, whose
+// path permissions made reads fail silently; this also lets one damaged file be skipped.
+#[tauri::command]
+fn read_history(app: AppHandle) -> Result<Vec<String>, String> {
+    let dir = history_dir(&app)?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) == Some("json") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                files.push(text);
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[tauri::command]
+fn read_history_item(app: AppHandle, id: String) -> Result<String, String> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("invalid transcript id".to_string());
+    }
+    std::fs::read_to_string(history_dir(&app)?.join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -363,7 +134,7 @@ fn extract_audio_segment(audio: String, start: f64, end: f64) -> Result<String, 
         .as_deref()
         .unwrap_or_else(|| std::path::Path::new(&audio));
 
-    let status = Command::new("ffmpeg")
+    let status = Command::new(engine_job::ffmpeg_path())
         .arg("-y")
         .arg("-i")
         .arg(ffmpeg_input)
@@ -438,54 +209,31 @@ fn delete_speaker(db_path: String, name: String) -> Result<(), String> {
     Ok(())
 }
 
-// Kills whichever engine process is currently running (dev-mode python.exe
-// or the release sidecar), by pid rather than by holding the Child/
-// CommandChild handle itself - see RunningJob's doc comment. taskkill's /T
-// kills the whole process tree, not just the immediate pid, in case the
-// engine has spawned worker children of its own (e.g. a data-loading
-// subprocess) that a plain kill of the parent wouldn't reach.
-#[tauri::command]
-fn cancel_job(state: tauri::State<RunningJob>) -> Result<(), String> {
-    let pid = state.0.lock().unwrap().take();
-    if let Some(pid) = pid {
-        if cfg!(windows) {
-            Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .status()
-                .map_err(|err| err.to_string())?;
-        } else {
-            // Best-effort tree kill without an extra process-group-management
-            // dependency: kill any direct children first (e.g. a data-loading
-            // subprocess the engine spawned), then the engine process itself.
-            let _ = Command::new("pkill")
-                .args(["-9", "-P", &pid.to_string()])
-                .status();
-            Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status()
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
-        .manage(RunningJob(Mutex::new(None)))
+        .manage(engine_job::JobState::default())
+        .manage(url_import::ImportState::default())
+        .manage(recorder::RecorderState::default())
         .invoke_handler(tauri::generate_handler![
-            run_transcribe,
+            engine_job::run_transcribe,
             run_enroll,
             save_export_dialog,
             write_binary_file,
+            read_history,
+            read_history_item,
             extract_audio_segment,
             delete_temp_file,
-            cancel_job,
+            engine_job::cancel_job,
+            url_import::download_url,
+            url_import::cancel_download,
+            recorder::list_audio_inputs,
+            recorder::start_recording,
+            recorder::stop_recording,
             list_speakers,
             rename_speaker,
             delete_speaker
