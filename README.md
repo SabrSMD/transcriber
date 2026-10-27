@@ -1,170 +1,118 @@
 # Transcriber
 
-A fully local, offline desktop app that transcribes speech from video/audio
-files, splits the transcript by speaker (diarization), recognizes recurring
-speakers across sessions via voiceprint matching, and exports the result as an
-Excel (.xlsx) cue sheet (ROLE / LINE / NOTES / TIMING, one row per speaker
-turn, each speaker's rows tinted a distinct color).
+A fully local desktop app that transcribes speech from video and audio files, splits the
+transcript by speaker, and exports it as a spreadsheet, subtitles, a Word document and more.
+Russian is the focus: it uses a dedicated Russian model (GigaAM v3). English and 24 other
+European languages use NVIDIA's Parakeet v3.
 
-Everything runs on-device. The only network use is downloading models from
-Hugging Face on first run (you paste in your own HF token) and, for speaker
-diarization, one-time authentication against a gated model repo.
+Everything runs on your computer. The network is used only to download the speech models the
+first time you use a language, and, if you choose, to fetch the audio of a web link.
+
+## Features
+
+- **Transcription** of video and audio files, batch queue with progress and cancel.
+- **Languages:** Russian (GigaAM v3), English and 24 other European languages (Parakeet v3).
+- **Speakers:** automatic speaker separation with a speaker-count picker; fix a few lines by
+  hand and "Re-label from my corrections" applies them to the rest.
+- **Review tools:** words the recognizer was unsure of are highlighted, and invented one-word
+  lines on non-speech sounds are dropped. An optional list of names and terms makes the Russian
+  engine favour those spellings.
+- **Editing:** per-line text edits, notes, merge, split, speaker rename and reassignment,
+  playback synced to the transcript.
+- **Export:** Excel cue sheet (.xlsx), Word (.docx), web page (.html, prints to PDF), plain text
+  (.txt), subtitles (.srt, .vtt), spreadsheet data (.csv) and data (.json).
+- **Get audio from a link** (via yt-dlp, downloaded on first use) and **record** a microphone or
+  system audio.
 
 ## Stack
 
 | Layer | Tech |
 |---|---|
-| Frontend | React 18 + TypeScript + Vite |
+| Frontend | React + TypeScript + Vite |
 | Desktop shell | Tauri v2 (Rust) |
-| Engine | Python 3.11 (whisperx, pyannote.audio, resemblyzer) |
-| Media | ffmpeg (bundled as a Tauri sidecar) |
+| Speech engine | Rust + ONNX Runtime (`crates/asr-core`), compiled into the app |
+| Media | static ffmpeg, bundled as a Tauri sidecar named `transcriber-ffmpeg` |
 
-The Rust shell spawns the Python engine as a subprocess, writes one JSON job
-to its stdin, and reads newline-delimited JSON progress/result events from its
-stdout (see `engine/main.py` for the exact contract).
+There is no Python and no separate engine process. The engine decodes audio through ffmpeg,
+finds speech with Silero VAD, recognizes it with GigaAM v3 (Russian) or Parakeet v3 (other
+languages), and separates speakers with WeSpeaker voiceprints.
+
+## Models and disk space
+
+Models are downloaded the first time a language is used, with progress, resume after an
+interruption and a SHA-256 check of every file. They are stored in the app's data folder.
+
+| Use | Download |
+|---|---|
+| Russian, standard (int8) | about 253 MB (includes the speaker model) |
+| Russian, maximum accuracy (fp32) | about 920 MB |
+| English and other European languages | about 700 MB |
+
+The installer itself is small, since no models or Python runtime are inside it.
 
 ## Installing
 
 Download the installer for your platform from the
-[Releases page](https://github.com/SabrSMD/transcriber/releases/latest).
-None of the builds are code-signed yet (Windows) or notarized (macOS), so
-each platform needs one extra step on first install - this doesn't mean
-anything is actually wrong with the app, it's just what an unsigned binary
-looks like to the OS.
+[Releases page](https://github.com/SabrSMD/transcriber/releases/latest). The builds are not
+code-signed yet, so each platform needs one extra step on first install.
 
-**Windows** - before running the downloaded `.msi` or `.exe`, right-click it
-→ **Properties** → check **Unblock** (bottom of the General tab) → OK. This
-clears the "Mark of the Web" flag Windows stamps on anything downloaded via a
-browser, which is what triggers the "Windows protected your PC" SmartScreen
-warning. Skipping this step isn't harmful either - SmartScreen's warning has
-a "More info" → "Run anyway" link, it just looks scarier than it needs to.
+**Windows** - before running the downloaded `.msi` or `.exe`, right-click it, choose
+**Properties**, tick **Unblock** and press OK. On Windows 11 with **Smart App Control** turned
+on, an unsigned program can be blocked outright; signing the builds is planned. If a freshly
+installed or built copy is refused once, starting it again normally works.
 
-**macOS** - open the `.dmg` and drag `Transcriber.app` into `Applications`.
-On first launch, don't double-click it - **right-click (Control-click) →
-Open**, then click **Open** again in the confirmation dialog. This only
-needs to be done once; double-clicking works normally after that. (If it
-still refuses, run `xattr -cr /Applications/Transcriber.app` in Terminal.)
+**macOS** (Apple Silicon, macOS 13.4 or newer) - open the `.dmg` and drag `Transcriber.app` into
+`Applications`. The app is signed ad hoc, not notarized, so macOS will not open it with a
+double-click the first time:
+- macOS 14 and earlier: right-click (Control-click) the app, choose **Open**, then **Open** again.
+- macOS 15 and later: try to open it once, then go to **System Settings > Privacy & Security**,
+  scroll down and press **Open Anyway** next to Transcriber.
+- If macOS still says the app is damaged, run `xattr -cr /Applications/Transcriber.app` in
+  Terminal and open it again.
 
-**Linux** - install the `.deb` with `sudo dpkg -i Transcriber_*.deb` (or
-double-click it if your desktop's Software Center handles `.deb` installs).
-If it complains about missing dependencies, run
-`sudo apt --fix-broken install` afterward. No extra step needed to launch it
-- Linux has no Gatekeeper/SmartScreen equivalent.
+Microphone and system-audio recording ask for permission the first time you press Record.
+Recording system audio requires macOS 14.6 or newer.
 
-Once it's open on any platform, see [Hugging Face token & model
-access](#hugging-face-token--model-access) below for the one-time setup
-needed before you can transcribe anything.
+**Linux** (x86_64) - install the `.deb` with `sudo dpkg -i Transcriber_*.deb`, then
+`sudo apt --fix-broken install` if it reports missing dependencies.
 
-## Prerequisites
+## Building from source
 
-The following is only relevant if you want to build the app from source
-(contributing, or your platform/architecture isn't covered by the Releases
-page - see [Building a packaged app](#building-a-packaged-app)).
+Requirements: Node.js (LTS), Rust (via rustup), and the native toolchain for your OS (MSVC
+build tools on Windows, Xcode command line tools on macOS, and on Linux the Tauri packages plus
+`libasound2-dev`; the exact list is in `.github/workflows/build.yml`).
 
-- Node.js (LTS) and npm
-- Rust (via rustup)
-  - Windows also needs the MSVC linker (Visual Studio Build Tools, "Desktop
-    development with C++" workload)
-  - Linux also needs Tauri's usual native deps (webkit2gtk, appindicator,
-    etc.) - see the `apt-get install` list in `.github/workflows/build.yml`'s
-    `build-linux` job
-- Python 3.11
-- ffmpeg on PATH (for local dev; the packaged app bundles its own)
+The app needs a static ffmpeg binary under `src-tauri/binaries/`, named for your platform:
 
-## Setup
+| Platform | File name |
+|---|---|
+| Windows (x64) | `transcriber-ffmpeg-x86_64-pc-windows-msvc.exe` |
+| macOS (Apple Silicon) | `transcriber-ffmpeg-aarch64-apple-darwin` |
+| Linux (x64) | `transcriber-ffmpeg-x86_64-unknown-linux-gnu` |
+
+The release workflow downloads a pinned build and verifies its checksum; for local work you can
+copy any ffmpeg binary there. In development the app also falls back to `ffmpeg` on your PATH.
 
 ```bash
 npm install
-
-cd engine
-python -m venv venv
-venv\Scripts\pip install -r requirements.txt   # Windows
-# venv/bin/pip install -r requirements.txt     # macOS/Linux
+npm run tauri dev      # run in development
+npm run tauri build    # packaged installer
 ```
 
-Run the app in dev mode from the repo root:
+Installers land under `src-tauri/target/release/bundle/` (`msi/` and `nsis/` on Windows, `dmg/`
+on macOS, `deb/` on Linux). Releases are built by `.github/workflows/build.yml` on every `v*`
+tag, and the workflow can also be started by hand from the Actions tab to test a build.
 
-```bash
-npm run tauri dev
-```
-
-In dev mode, the Rust shell spawns the engine directly out of `engine/venv`
-(`Scripts/python.exe` on Windows, `bin/python` on macOS/Linux - see
-`dev_engine_command` in `src-tauri/src/lib.rs`) running `engine/main.py`.
-The PyInstaller-bundled sidecar binary is only used in packaged builds.
-
-## Building a packaged app
-
-The CI workflow (`.github/workflows/build.yml`) is the source of truth for
-each platform's exact build steps and target-triple sidecar naming - it
-builds Windows (x86_64), macOS (Apple Silicon / aarch64 only - Intel Macs
-aren't currently built), and Linux (x86_64) on every `v*` tag push. To build
-locally, mirror the steps for your OS from that file. In short, for each
-platform:
-
-```bash
-# From engine/, with the venv active - pip uninstall typing beforehand,
-# since resemblyzer pulls in the obsolete `typing` PyPI package as a
-# transitive dependency, which breaks PyInstaller:
-pip uninstall -y typing
-
-pyinstaller --onefile --name engine \
-  --collect-all whisperx --collect-all pyannote.audio --collect-all pyannote.pipeline \
-  --collect-all onnxruntime --collect-all resemblyzer \
-  --copy-metadata pyannote.audio --copy-metadata transformers --copy-metadata torch \
-  --copy-metadata huggingface_hub --copy-metadata torchcodec \
-  --hidden-import pyannote.audio.pipelines.voice_activity_detection \
-  --hidden-import pyannote.audio.pipelines.speaker_diarization \
-  --add-data "nltk_data:nltk_data" \
-  main.py
-```
-
-`--add-data`'s separator is OS-dependent: `nltk_data:nltk_data` on
-macOS/Linux, `nltk_data;nltk_data` on Windows (PowerShell also needs `^` line
-continuations instead of `\`, and `dist\engine.exe` instead of `dist/engine`).
-
-`engine/nltk_data` (committed to the repo) bundles the NLTK punkt_tab data
-whisperx's alignment step needs. Without `--add-data`, a packaged app tries
-to download it at runtime, which fails outright on networks/proxies NLTK's
-downloader can't SSRF-validate - see `engine/main.py`'s `NLTK_DATA` handling.
-
-Then copy the built engine and your system's `ffmpeg` binary into
-`src-tauri/binaries/` under the matching target-triple name (see
-`tauri.conf.json`'s `externalBin`), and build the Tauri app from the repo
-root:
-
-| Platform | Sidecar names |
-|---|---|
-| Windows (x86_64) | `engine-x86_64-pc-windows-msvc.exe`, `ffmpeg-x86_64-pc-windows-msvc.exe` |
-| macOS (Apple Silicon) | `engine-aarch64-apple-darwin`, `ffmpeg-aarch64-apple-darwin` |
-| Linux (x86_64) | `engine-x86_64-unknown-linux-gnu`, `ffmpeg-x86_64-unknown-linux-gnu` |
-
-```bash
-npm run tauri build
-```
-
-Installers land under `src-tauri/target/release/bundle/`: `msi/` and `nsis/`
-on Windows, `dmg/` on macOS, `deb/` on Linux. (AppImage is deliberately not
-built - it downloads several hundred MB of extra packaging tooling at build
-time, which ran the CI Linux runner out of disk space; `.deb` alone covers
-Debian/Ubuntu-based distros fine.)
-
-## Hugging Face token & model access
-
-Speaker diarization uses the gated
-[`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1)
-model. To use it you need to:
-
-1. Accept that model's terms on huggingface.co (once, per HF account).
-2. Generate a Hugging Face access token and paste it into the app's Settings
-   tab (or the first-run prompt).
-
-The token is stored locally via `tauri-plugin-store` and is never sent
-anywhere except to huggingface.co to download models. If a token has ever
-been shared in plaintext (chat, screenshots, etc.), revoke it on
-huggingface.co and generate a new one.
+A command-line tool for trying the engine without the app lives in
+`crates/asr-core/examples/transcribe.rs`.
 
 ## Privacy
 
-Transcription, diarization, and voiceprint matching all run on-device.
-Nothing about the audio/video content itself leaves your machine.
+Transcription, speaker separation and everything else happen on your machine; the audio never
+leaves it. Downloads go to Hugging Face (speech models), GitHub (the ffmpeg build used by
+releases, and the link downloader) and the sites whose links you paste.
+
+## Licenses
+
+The app is MIT licensed. Third-party models, libraries and tools, including the licenses that
+require attribution, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

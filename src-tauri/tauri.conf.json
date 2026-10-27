@@ -35,6 +35,15 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/ffmpeg"]
+    "externalBin": ["binaries/transcriber-ffmpeg"],
+    "macOS": {
+      "minimumSystemVersion": "13.4",
+      "signingIdentity": "-"
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libasound2"]
+      }
+    }
   }
 }

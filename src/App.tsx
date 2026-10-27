@@ -1286,7 +1286,7 @@ function TranscribeTab({
               ) : (
                 <div className="model-picker">
                   <span className="model-picker-label">Model</span>
-                  <span className="model-picker-note">Parakeet v3 (670 MB, downloaded once)</span>
+                  <span className="model-picker-note">Parakeet v3 (about 700 MB, downloaded once)</span>
                 </div>
               )}
               <div className="model-picker">
@@ -1310,7 +1310,7 @@ function TranscribeTab({
                   <textarea
                     className="settings-select vocabulary-input"
                     rows={3}
-                    placeholder={"One per line, e.g.\nВару\nФеликс"}
+                    placeholder="One name or term per line"
                     value={settings.vocabulary}
                     onChange={(e) => onSettingsChange({ ...settings, vocabulary: e.target.value })}
                   />

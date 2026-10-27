@@ -36,8 +36,9 @@ impl Default for JobState {
 }
 
 /// The bundled ffmpeg sidecar sits next to the app executable; fall back to PATH (dev machines).
+/// It is named `transcriber-ffmpeg` so a Linux package never collides with the system `ffmpeg`.
 pub fn ffmpeg_path() -> PathBuf {
-    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let name = if cfg!(windows) { "transcriber-ffmpeg.exe" } else { "transcriber-ffmpeg" };
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
