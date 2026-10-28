@@ -91,11 +91,39 @@ fn read_history(app: AppHandle) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-#[tauri::command]
-fn read_history_item(app: AppHandle, id: String) -> Result<String, String> {
+fn valid_history_id(id: &str) -> Result<(), String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err("invalid transcript id".to_string());
     }
+    Ok(())
+}
+
+// Saves through a temporary file and a rename, so a crash or power loss mid-write can never
+// leave a half-written transcript behind.
+#[tauri::command]
+fn write_history_item(app: AppHandle, id: String, json: String) -> Result<(), String> {
+    valid_history_id(&id)?;
+    let dir = history_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(format!("{id}.json"));
+    let temp = dir.join(format!("{id}.json.tmp"));
+    std::fs::write(&temp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_history_item(app: AppHandle, id: String) -> Result<(), String> {
+    valid_history_id(&id)?;
+    match std::fs::remove_file(history_dir(&app)?.join(format!("{id}.json"))) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn read_history_item(app: AppHandle, id: String) -> Result<String, String> {
+    valid_history_id(&id)?;
     std::fs::read_to_string(history_dir(&app)?.join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
@@ -213,7 +241,6 @@ fn delete_speaker(db_path: String, name: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(engine_job::JobState::default())
@@ -226,6 +253,8 @@ pub fn run() {
             write_binary_file,
             read_history,
             read_history_item,
+            write_history_item,
+            delete_history_item,
             extract_audio_segment,
             delete_temp_file,
             engine_job::cancel_job,

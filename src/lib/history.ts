@@ -1,18 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { BaseDirectory, mkdir, remove, writeTextFile } from "@tauri-apps/plugin-fs";
 import type { HistoryItem } from "../types";
 
-const HISTORY_DIR = "history";
-
-async function ensureHistoryDir(): Promise<void> {
-  await mkdir(HISTORY_DIR, { baseDir: BaseDirectory.AppData, recursive: true });
-}
+// Saved transcripts live in the app's data folder and are read and written by the app's own
+// Rust code (see read_history / write_history_item in src-tauri/src/lib.rs).
 
 export async function saveTranscript(item: HistoryItem): Promise<void> {
-  await ensureHistoryDir();
-  await writeTextFile(`${HISTORY_DIR}/${item.id}.json`, JSON.stringify(item), {
-    baseDir: BaseDirectory.AppData,
-  });
+  await invoke("write_history_item", { id: item.id, json: JSON.stringify(item) });
 }
 
 export async function listHistory(): Promise<HistoryItem[]> {
@@ -33,5 +26,5 @@ export async function loadTranscript(id: string): Promise<HistoryItem> {
 }
 
 export async function deleteTranscript(id: string): Promise<void> {
-  await remove(`${HISTORY_DIR}/${id}.json`, { baseDir: BaseDirectory.AppData });
+  await invoke("delete_history_item", { id });
 }

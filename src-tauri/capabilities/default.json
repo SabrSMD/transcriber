@@ -11,60 +11,7 @@
     "opener:default",
     "store:default",
     "dialog:default",
-    {
-      "identifier": "fs:allow-mkdir",
-      "allow": [
-        {
-          "path": "$APPDATA/history"
-        },
-        {
-          "path": "$APPDATA/history/**"
-        }
-      ]
-    },
-    {
-      "identifier": "fs:allow-read-dir",
-      "allow": [
-        {
-          "path": "$APPDATA/history"
-        },
-        {
-          "path": "$APPDATA/history/**"
-        }
-      ]
-    },
-    {
-      "identifier": "fs:allow-read-text-file",
-      "allow": [
-        {
-          "path": "$APPDATA/history"
-        },
-        {
-          "path": "$APPDATA/history/**"
-        }
-      ]
-    },
-    {
-      "identifier": "fs:allow-write-text-file",
-      "allow": [
-        {
-          "path": "$APPDATA/history"
-        },
-        {
-          "path": "$APPDATA/history/**"
-        }
-      ]
-    },
-    {
-      "identifier": "fs:allow-remove",
-      "allow": [
-        {
-          "path": "$APPDATA/history"
-        },
-        {
-          "path": "$APPDATA/history/**"
-        }
-      ]
-    }
+    "dialog:allow-confirm",
+    "dialog:allow-ask"
   ]
 }
