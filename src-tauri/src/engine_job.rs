@@ -119,11 +119,20 @@ fn run_job(
     let looks_invented =
         |t: &asr_core::Turn| t.text.split_whitespace().count() <= 2 && t.confidence < HALLUCINATION_CONFIDENCE;
 
+    // Speakers whose voice is in the library get their saved name; the rest are numbered.
+    let known = crate::speaker_library::name_speakers(
+        &app.path().app_data_dir().context("no app data directory")?.join("speakers.db"),
+        &turns,
+    );
+    let label = |speaker: usize| {
+        known.get(speaker).cloned().flatten().unwrap_or_else(|| format!("Speaker {}", speaker + 1))
+    };
+
     Ok(turns
         .into_iter()
         .filter(|t| !t.text.trim().is_empty() && !looks_invented(t))
         .map(|t| Utterance {
-            speaker: format!("Speaker {}", t.speaker + 1),
+            speaker: label(t.speaker),
             text: t.text.trim().to_string(),
             start: t.start,
             end: t.end,

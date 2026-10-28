@@ -28,6 +28,7 @@ import {
   deleteSpeakerGlobal,
   enrollSpeaker,
   listSpeakers,
+  type SavedSpeaker,
   renameSpeakerGlobal,
   transcribeVideo,
   downloadUrl,
@@ -1074,53 +1075,32 @@ function TranscribeTab({
   }
 
   async function confirmRename(newName: string) {
-    // `enrolling` blocks starting a second rename while one is still in
-    // flight - without it, nothing stops a second confirmRename call from
-    // registering another unscoped "job-event" listener before the first
-    // one's enroll job finishes, so whichever job's terminal event fires
-    // first gets picked up by both listeners and resolves the wrong one.
+    // `enrolling` blocks starting a second rename while the first is still saving its voice.
     if (!renameTarget || !selectedFile || !utterances || enrolling) return;
     const oldLabel = renameTarget;
-    const candidates = utterances.filter((u) => u.speaker === oldLabel);
-    const longest = candidates.reduce((a, b) => (b.end - b.start > a.end - a.start ? b : a));
+    // Voiceprints of this speaker's lines, kept from when the transcript was made. Lines
+    // from transcripts made before voiceprints existed have none.
+    const voiceprints = utterances
+      .filter((u) => u.speaker === oldLabel && u.emb && u.emb.length > 0)
+      .map((u) => u.emb as number[]);
 
     setRenameTarget(null);
     setEnrolling(true);
     setError(null);
-    let segmentPath: string | null = null;
-    let enrolled = false;
     try {
-      segmentPath = await invoke<string>("extract_audio_segment", {
-        audio: selectedFile,
-        start: longest.start,
-        end: longest.end,
-      });
-      enrolled = await new Promise<boolean>((resolve) => {
-        let unlisten: (() => void) | undefined;
-        enrollSpeaker(segmentPath as string, newName, dbPath, (event) => {
-          if (event.type === "enrolled") {
-            unlisten?.();
-            resolve(true);
-          } else if (event.type === "error") {
-            unlisten?.();
-            setError(event.message);
-            resolve(false);
-          }
-        }).then((fn) => {
-          unlisten = fn;
-        });
-      });
+      if (voiceprints.length > 0) {
+        await enrollSpeaker(dbPath, newName, voiceprints);
+      } else {
+        setError(
+          "Renamed, but this transcript has no voice data for that speaker (it was made by an older version), so the voice was not saved."
+        );
+      }
     } catch (err) {
-      setError(String(err));
+      // The name is still applied below; only learning the voice failed.
+      setError(`Renamed, but the voice could not be saved: ${String(err)}`);
     } finally {
-      if (segmentPath) void invoke("delete_temp_file", { path: segmentPath });
       setEnrolling(false);
     }
-
-    // Only apply the rename if the voiceprint was actually enrolled -
-    // otherwise the UI would show a successful rename for a speaker whose
-    // voice was never learned, and future recordings would never match them.
-    if (!enrolled) return;
 
     setUtterances((prev) => {
       const next = prev?.map((u) => (u.speaker === oldLabel ? { ...u, speaker: newName } : u)) ?? prev;
@@ -1708,7 +1688,7 @@ function HistoryTab({ onOpenItem }: { onOpenItem: (item: HistoryItem) => void })
 }
 
 function SpeakersTab({ dbPath }: { dbPath: string }) {
-  const [speakers, setSpeakers] = useState<string[] | null>(null);
+  const [speakers, setSpeakers] = useState<SavedSpeaker[] | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -1762,11 +1742,12 @@ function SpeakersTab({ dbPath }: { dbPath: string }) {
       <div className="history-list">
         {speakers?.length === 0 && (
           <div className="history-empty">
-            No enrolled voices yet - rename a speaker during or after a transcription to enroll them, so
-            future recordings can recognize their voice automatically.
+            No saved voices yet. Rename a speaker in a transcript and their voice is saved, so later
+            recordings name them automatically. The more lines it learns from, the better it recognizes
+            them.
           </div>
         )}
-        {speakers?.map((name) => (
+        {speakers?.map(({ name, samples }) => (
           <div className="history-item" key={name} style={{ cursor: "default" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <div
@@ -1775,7 +1756,12 @@ function SpeakersTab({ dbPath }: { dbPath: string }) {
               >
                 {initials(name)}
               </div>
-              <div className="history-item-name">{name}</div>
+              <div>
+                <div className="history-item-name">{name}</div>
+                <div className="history-item-meta">
+                  Learned from {samples} {samples === 1 ? "line" : "lines"}
+                </div>
+              </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button className="icon-btn" onClick={() => setRenaming(name)} title="Rename">

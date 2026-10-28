@@ -22,7 +22,6 @@ export interface Utterance {
 export type JobEvent =
   | { type: "status"; pct: number; message: string }
   | { type: "utterances"; pct: number; data: Utterance[] }
-  | { type: "enrolled"; name: string }
   | { type: "error"; message: string };
 
 // "standard" = int8-quantized speech model (~225 MB); "maximum" = full precision (~885 MB).

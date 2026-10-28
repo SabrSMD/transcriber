@@ -34,25 +34,26 @@ export function transcribeVideo(
   );
 }
 
-export function enrollSpeaker(
-  audioPath: string,
-  name: string,
-  dbPath: string,
-  onEvent: (event: JobEvent) => void
-): Promise<UnlistenFn> {
-  return runJob("run_enroll", { audio: audioPath, name, dbPath }, onEvent);
-}
-
 export function cancelJob(): Promise<void> {
   return invoke("cancel_job");
 }
 
-// Speaker management reads/writes speakers.db directly (Rust + bundled
-// rusqlite) rather than through the engine - listing/renaming/deleting a
-// few rows doesn't need to pay the cost of importing whisperx/torch/
-// pyannote just to run a query.
-export function listSpeakers(dbPath: string): Promise<string[]> {
+// The voice library (speakers.db): named voiceprints that let later recordings recognise a
+// speaker automatically.
+export interface SavedSpeaker {
+  name: string;
+  // How many recorded lines this voice is built from.
+  samples: number;
+}
+
+export function listSpeakers(dbPath: string): Promise<SavedSpeaker[]> {
   return invoke("list_speakers", { dbPath });
+}
+
+// Teaches the library a voice from the voiceprints of lines that belong to `name`; resolves with
+// how many lines were used.
+export function enrollSpeaker(dbPath: string, name: string, embeddings: number[][]): Promise<number> {
+  return invoke("enroll_speaker", { dbPath, name, embeddings });
 }
 
 export function renameSpeakerGlobal(dbPath: string, oldName: string, newName: string): Promise<void> {

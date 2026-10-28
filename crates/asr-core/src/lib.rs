@@ -11,6 +11,7 @@ pub mod ortx;
 pub mod parakeet;
 pub mod turns;
 pub mod vad;
+pub mod voiceprint;
 
 use anyhow::{bail, Result};
 use std::path::Path;
