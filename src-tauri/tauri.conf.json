@@ -43,7 +43,11 @@
     },
     "linux": {
       "deb": {
-        "depends": ["libasound2"]
+        "depends": [
+          "libasound2",
+          "libc6 (>= 2.38)",
+          "libstdc++6 (>= 13)"
+        ]
       }
     }
   }

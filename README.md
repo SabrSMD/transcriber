@@ -77,13 +77,16 @@ Microphone and system-audio recording ask for permission the first time you pres
 Recording system audio requires macOS 14.6 or newer.
 
 **Linux** (x86_64) - install the `.deb` with `sudo dpkg -i Transcriber_*.deb`, then
-`sudo apt --fix-broken install` if it reports missing dependencies.
+`sudo apt --fix-broken install` if it reports missing dependencies. The speech engine's bundled
+ONNX Runtime requires glibc 2.38 or newer, so use Ubuntu 24.04, Debian 13, or another distribution
+with glibc 2.38+.
 
 ## Building from source
 
 Requirements: Node.js (LTS), Rust (via rustup), and the native toolchain for your OS (MSVC
 build tools on Windows, Xcode command line tools on macOS, and on Linux the Tauri packages plus
-`libasound2-dev`; the exact list is in `.github/workflows/build.yml`).
+`libasound2-dev`; the exact list is in `.github/workflows/build.yml`). Linux release builds need
+glibc 2.38+ because of the bundled ONNX Runtime.
 
 The app needs a static ffmpeg binary under `src-tauri/binaries/`, named for your platform:
 

@@ -71,9 +71,10 @@ jobs:
             checksum_name: SHA256SUMS-macos.txt
             bundles: |
               src-tauri/target/release/bundle/dmg/*.dmg
-          # Built on 22.04 so the .deb also installs on older distributions.
+          # ort's prebuilt ONNX Runtime requires glibc 2.38+ and GCC 13-era libstdc++.
+          # Ubuntu 24.04 is the first hosted runner with a compatible toolchain.
           - name: linux
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             triple: x86_64-unknown-linux-gnu
             exe: ""
             ffmpeg_asset: ffmpeg-linux-x64.gz
@@ -131,6 +132,40 @@ jobs:
           # libraries that are not on the user's machine) must fail the build, not the user.
           "$SIDECAR" -version | head -n 1
           ls -l "$SIDECAR"
+
+      - name: Cache WiX toolset for MSI bundling
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA 'tauri\WixTools314'
+          $required = @(
+            'candle.exe', 'candle.exe.config', 'darice.cub', 'light.exe',
+            'light.exe.config', 'wconsole.dll', 'winterop.dll', 'wix.dll',
+            'WixUIExtension.dll', 'WixUtilExtension.dll'
+          )
+          $complete = (Test-Path $cache) -and (($required | Where-Object { -not (Test-Path (Join-Path $cache $_)) }).Count -eq 0)
+          if (-not $complete) {
+            Remove-Item $cache -Recurse -Force -ErrorAction SilentlyContinue
+            $download = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+            $extract = Join-Path $env:RUNNER_TEMP 'wix314-extract'
+            New-Item -ItemType Directory -Force $extract | Out-Null
+            curl.exe --fail --location --retry 8 --retry-all-errors --retry-delay 5 `
+              --output $download `
+              'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
+            $hash = (Get-FileHash $download -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31') {
+              throw "WiX checksum mismatch: $hash"
+            }
+            Expand-Archive -Path $download -DestinationPath $extract -Force
+            $candle = Get-ChildItem $extract -Recurse -Filter candle.exe | Select-Object -First 1
+            if (-not $candle) { throw 'candle.exe was not found in the WiX archive' }
+            New-Item -ItemType Directory -Force $cache | Out-Null
+            Copy-Item (Join-Path $candle.Directory.FullName '*') $cache -Recurse -Force
+          }
+          foreach ($file in $required) {
+            if (-not (Test-Path (Join-Path $cache $file))) { throw "WiX file missing: $file" }
+          }
+          Get-Item (Join-Path $cache 'candle.exe'), (Join-Path $cache 'light.exe') | Select-Object FullName,Length
 
       - name: Install frontend dependencies
         run: npm ci
