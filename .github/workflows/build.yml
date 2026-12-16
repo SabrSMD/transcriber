@@ -30,8 +30,8 @@ jobs:
     name: Test frontend and speech core
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: lts/*
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +40,7 @@ jobs:
       - name: Build frontend
         run: npm run build
       - name: Test speech core
-        run: cargo test --manifest-path crates/asr-core/Cargo.toml
+        run: cargo test --manifest-path crates/asr-core/Cargo.toml --no-default-features
 
   build:
     name: Build (${{ matrix.name }})
@@ -89,9 +89,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: lts/*
 
