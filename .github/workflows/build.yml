@@ -266,10 +266,16 @@ jobs:
           for pattern in $BUNDLES; do ls -l $pattern || true; done
 
       - name: Generate release checksums
+        env:
+          BUNDLES: ${{ matrix.bundles }}
         run: |
-          find src-tauri/target/release/bundle -type f -print0 |
-            while IFS= read -r -d '' file; do ${{ matrix.sha_cmd }} "$file"; done |
-            awk '{ path = $2; sub(/^.*\//, "", path); print $1 "  " path }' > "${{ matrix.checksum_name }}"
+          : > "${{ matrix.checksum_name }}"
+          for pattern in $BUNDLES; do
+            for file in $pattern; do
+              [ -f "$file" ] || continue
+              ${{ matrix.sha_cmd }} "$file"
+            done
+          done | awk '{ path = $2; sub(/^.*\//, "", path); print $1 "  " path }' > "${{ matrix.checksum_name }}"
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
