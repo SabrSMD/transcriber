@@ -5,9 +5,19 @@ edition = "2021"
 description = "Native, Python-free speech recognition core (Silero VAD + GigaAM v3 via ONNX Runtime)"
 license = "MIT"
 
+[features]
+default = ["runtime"]
+runtime = [
+    "ort/download-binaries",
+    "ort/tls-native",
+    "ort/copy-dylibs",
+    "ort/api-31",
+]
+test = ["ort/alternative-backend"]
+
 [dependencies]
 anyhow = "1"
-ort = "=2.0.0-rc.15"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing"] }
 sha2 = "0.10"
 ureq = "3"
 

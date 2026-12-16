@@ -40,7 +40,7 @@ jobs:
       - name: Build frontend
         run: npm run build
       - name: Test speech core
-        run: cargo test --manifest-path crates/asr-core/Cargo.toml --no-default-features
+        run: cargo test --manifest-path crates/asr-core/Cargo.toml --lib --no-default-features --features test
 
   build:
     name: Build (${{ matrix.name }})
