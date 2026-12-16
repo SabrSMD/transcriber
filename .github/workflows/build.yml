@@ -269,7 +269,7 @@ jobs:
         run: |
           find src-tauri/target/release/bundle -type f -print0 |
             while IFS= read -r -d '' file; do ${{ matrix.sha_cmd }} "$file"; done |
-            sed 's#.*/##' > "${{ matrix.checksum_name }}"
+            awk '{ path = $2; sub(/^.*\//, "", path); print $1 "  " path }' > "${{ matrix.checksum_name }}"
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
