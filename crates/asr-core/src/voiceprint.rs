@@ -1,15 +1,8 @@
-//! Voice library maths: turn a speaker's line voiceprints into one robust voiceprint, merge new
-//! samples into a stored one, and recognise which known voice (if any) a speaker is.
-//!
-//! Matching is deliberately conservative. A wrong name is worse than a missing one (the user
-//! can simply name the speaker, which teaches the library), so a speaker is only named when the
-//! similarity is high AND clearly better than the runner-up.
 
 /// Minimum cosine similarity between a speaker and a stored voice to name them.
 pub const MATCH_THRESHOLD: f32 = 0.58;
 /// The best match must beat the second-best stored voice by at least this much.
 pub const MATCH_MARGIN: f32 = 0.08;
-/// A speaker needs at least this many voiceprinted lines before we try to recognise them.
 pub const MIN_LINES_TO_MATCH: usize = 3;
 /// Stored voices stop getting "heavier" after this many samples, so they keep adapting.
 pub const MAX_WEIGHT: f32 = 100.0;
@@ -37,9 +30,6 @@ fn mean_unit(embs: &[&[f32]]) -> Option<Vec<f32>> {
     Some(unit(sum))
 }
 
-/// One robust voiceprint for a speaker from their lines' voiceprints: the average, recomputed
-/// from the 70% of lines closest to it, so a few lines assigned to the wrong speaker (or
-/// shouting, or overlapping voices) don't pollute it.
 pub fn centroid(embs: &[&[f32]]) -> Option<Vec<f32>> {
     let first = mean_unit(embs)?;
     if embs.len() < 5 {

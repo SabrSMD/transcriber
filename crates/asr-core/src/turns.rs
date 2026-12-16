@@ -1,8 +1,3 @@
-//! Turns a recognised segment into timed words and speaker turns.
-//!
-//! GigaAM v3 e2e writes an em-dash at every change of speaker ("- A!- B?"), which is a free,
-//! accurate turn boundary. Every word also carries its own start/end and the recogniser's
-//! confidence in it, which the app uses to flag doubtful words and to split overlong lines.
 
 use crate::gigaam::{detokenize, Token};
 
@@ -12,7 +7,6 @@ pub struct Word {
     pub text: String,
     pub start: f64,
     pub end: f64,
-    /// Lowest probability the recogniser gave any of the word's letters (0..1).
     pub prob: f32,
 }
 
@@ -21,9 +15,7 @@ pub struct RawTurn {
     pub start: f64,
     pub end: f64,
     pub text: String,
-    /// True when the recogniser marked a speaker change immediately before this turn.
     pub after_marker: bool,
-    /// Mean probability the recogniser gave the words of this turn (0..1); low = a guess.
     pub confidence: f32,
     pub words: Vec<Word>,
 }
@@ -46,7 +38,6 @@ fn is_punctuation(piece: &str) -> bool {
     !piece.is_empty() && piece.chars().all(|c| !c.is_alphanumeric())
 }
 
-/// Groups recogniser pieces into words with times (absolute, in seconds) and confidences.
 fn build_words(tokens: &[&Token], seg_start: f64, seg_end: f64) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut last_time: Vec<f64> = Vec::new(); // time of the latest piece of each word
@@ -91,8 +82,6 @@ fn build_words(tokens: &[&Token], seg_start: f64, seg_end: f64) -> Vec<Word> {
     words
 }
 
-/// One turn for the whole segment, for recognisers that don't mark speaker changes (their text
-/// may contain genuine dashes, which must not be mistaken for a change of speaker).
 pub fn whole_segment(seg_start: f64, seg_end: f64, text: &str, tokens: &[Token]) -> Vec<RawTurn> {
     let text = text.trim();
     if text.is_empty() {

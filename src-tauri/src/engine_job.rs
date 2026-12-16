@@ -1,5 +1,3 @@
-//! Native transcription jobs: speech recognition runs in-process (no Python, no engine sidecar).
-//! Emits the same `job-event` stream the frontend already understands.
 
 use anyhow::{Context, Result};
 use asr_core::{
@@ -15,7 +13,6 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{JobEvent, Utterance, UtteranceWord};
 
-/// Lines of at most two words below this mean confidence are treated as invented, not heard.
 const HALLUCINATION_CONFIDENCE: f32 = 0.65;
 
 type LoadedEngine = Option<(SpeechModel, Engine)>;
@@ -35,8 +32,6 @@ impl Default for JobState {
     }
 }
 
-/// The bundled ffmpeg sidecar sits next to the app executable; fall back to PATH (dev machines).
-/// It is named `transcriber-ffmpeg` so a Linux package never collides with the system `ffmpeg`.
 pub fn ffmpeg_path() -> PathBuf {
     let name = if cfg!(windows) { "transcriber-ffmpeg.exe" } else { "transcriber-ffmpeg" };
     std::env::current_exe()
@@ -114,8 +109,6 @@ fn run_job(
         cancel,
     )?;
 
-    // A recogniser forced to write something for a cough, a laugh or music tends to produce
-    // one or two words it isn't sure of ("Привет.", "Да."): leave those lines out.
     let looks_invented =
         |t: &asr_core::Turn| t.text.split_whitespace().count() <= 2 && t.confidence < HALLUCINATION_CONFIDENCE;
 
@@ -154,18 +147,17 @@ fn run_job(
 }
 
 #[tauri::command]
-pub fn run_transcribe(
+pub async fn run_transcribe(
     app: AppHandle,
     state: tauri::State<'_, JobState>,
     audio: String,
     model: String,
-    // ISO 639-1 code: Russian uses GigaAM, the other European languages use Parakeet.
     language: String,
     // Number of speakers to look for; 0 or missing = estimate automatically.
     speakers: Option<usize>,
     // Names and terms to favour (Russian engine only).
     vocabulary: Option<Vec<String>>,
-) {
+) -> Result<(), String> {
     let cancel = state.cancel.clone();
     let engine = state.engine.clone();
     cancel.store(false, Ordering::SeqCst);
@@ -175,21 +167,44 @@ pub fn run_transcribe(
         SpeechModel::European
     };
 
-    std::thread::spawn(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_job(&app, &audio, speech, speakers.filter(|&n| n > 0), &vocabulary.unwrap_or_default(), &cancel, &engine)
-        }));
-        let event = match outcome {
-            Ok(Ok(utterances)) => JobEvent::Utterances { pct: 100, data: utterances },
-            // The UI has already moved on when the user cancels, so stay quiet.
-            Ok(Err(_)) if cancel.load(Ordering::Relaxed) => return,
-            Ok(Err(err)) => JobEvent::Error { message: format!("{err:#}") },
-            Err(_) => JobEvent::Error {
-                message: "The speech engine crashed unexpectedly. Please try again.".to_string(),
-            },
-        };
+    // Keep the command alive until the worker finishes. Apart from making errors observable,
+    // this is important for the queue: cancelling one job must finish before the next job starts,
+    // otherwise both jobs can race over the shared engine and cancellation flag.
+    let worker_app = app.clone();
+    let worker_cancel = cancel.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_job(
+                &worker_app,
+                &audio,
+                speech,
+                speakers.filter(|&n| n > 0),
+                &vocabulary.unwrap_or_default(),
+                &worker_cancel,
+                &engine,
+            )
+        }))
+    })
+    .await;
+
+    let event = match result {
+        Ok(Ok(Ok(utterances))) => Some(JobEvent::Utterances { pct: 100, data: utterances }),
+        // The UI marks a cancelled job itself, so cancellation stays quiet.
+        Ok(Ok(Err(_))) if cancel.load(Ordering::Relaxed) => None,
+        Ok(Ok(Err(err))) => Some(JobEvent::Error { message: format!("{err:#}") }),
+        // A panic payload is intentionally not exposed to the user; the join error is also
+        // converted to the same stable message below.
+        Ok(Err(_)) => Some(JobEvent::Error {
+            message: "The speech engine crashed unexpectedly. Please try again.".to_string(),
+        }),
+        Err(_) => Some(JobEvent::Error {
+            message: "The speech engine crashed unexpectedly. Please try again.".to_string(),
+        }),
+    };
+    if let Some(event) = event {
         let _ = app.emit("job-event", event);
-    });
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -60,14 +60,11 @@ type View = "transcribe" | "jobs" | "history" | "speakers" | "settings";
 
 const MODELS: ModelName[] = ["standard", "maximum"];
 const MODEL_LABEL: Record<ModelName, string> = {
-  standard: "Standard (225 MB)",
-  maximum: "Maximum accuracy (885 MB)",
+  standard: "Standard (253 MB)",
+  maximum: "Maximum accuracy (920 MB)",
 };
 const BADGE_TEXT = `#${SPEAKER_BADGE_TEXT}`;
 
-// Words the recogniser was unsure of get a highlight: 2 = "check this" (p < 0.5), 1 = "maybe".
-// Returns null when there is nothing to show or the text no longer matches the recognised
-// words (the user edited the line).
 function uncertainSegments(u: Utterance): { text: string; level: 0 | 1 | 2 }[] | null {
   if (!u.words || u.words.length === 0) return null;
   if (u.words.map((w) => w.w).join(" ") !== u.text) return null;
@@ -266,10 +263,6 @@ function PlayerBar({
   );
 }
 
-// Shared between TranscribeTab's live result view and HistoryTab's read-only
-// view - editable=false (History) hides the rename/reassign affordances and
-// renders plain text instead of a textarea; onSeek (from useAudioPlayer, when
-// a source file is available) makes each line's timestamp clickable.
 function TranscriptView({
   turns,
   speakers,
@@ -481,23 +474,11 @@ export default function App() {
   const [view, setView] = useState<View>("transcribe");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [dbPath, setDbPath] = useState<string>("");
-  // Reopening a History item is treated as equivalent to having just
-  // finished transcribing it - it's handed to TranscribeTab, which seeds its
-  // state from it and lands directly in the same fully-editable/exportable
-  // result view, instead of History having its own separate read-only copy
-  // of that view (which is what used to make past transcriptions
-  // uneditable/unexportable once you navigated away from them).
   const [openHistoryItem, setOpenHistoryItem] = useState<HistoryItem | null>(null);
-  // The job queue lives here, not inside TranscribeTab, specifically so it
-  // survives switching tabs - TranscribeTab used to own progress/listener
-  // state locally, so navigating away while a job ran unmounted it, leaked
-  // the "job-event" listener (never torn down), and orphaned the still-
-  // running engine process with no way to see its progress or cancel it.
-  // One job runs at a time (matches the single RunningJob pid the Rust side
-  // tracks); others wait as "queued" - see the scheduling effect below.
   const [jobs, setJobs] = useState<TranscribeJob[]>([]);
   const [jobsNotice, setJobsNotice] = useState<string | null>(null);
   const jobUnlistenRef = useRef<(() => void) | undefined>(undefined);
+  const jobDoneRef = useRef<Promise<void> | undefined>(undefined);
   const startingJobRef = useRef<string | null>(null);
 
   function openHistoryItemInTranscribeTab(item: HistoryItem) {
@@ -540,7 +521,15 @@ export default function App() {
     if (job.status === "running") {
       jobUnlistenRef.current?.();
       jobUnlistenRef.current = undefined;
-      await cancelJob();
+      try {
+        await cancelJob();
+      } finally {
+        // Do not release the queue slot until the native command has returned. The engine and
+        // cancellation flag are shared by jobs, so starting another job too early can make the
+        // cancelled worker affect the next one.
+        await jobDoneRef.current;
+        jobDoneRef.current = undefined;
+      }
     }
     if (job.status === "queued" || job.status === "running") {
       updateJob(id, { status: "cancelled" });
@@ -564,16 +553,11 @@ export default function App() {
     if (jobs.some((j) => j.status === "running")) return;
     const next = jobs.find((j) => j.status === "queued");
     if (!next) return;
-    // React StrictMode (dev only) re-invokes this effect's setup twice using
-    // the same render's closure, before the setJobs below is reflected in a
-    // new render - without this ref guard (mutated synchronously, unlike
-    // batched state) that would start the same job with two concurrent
-    // transcribeVideo calls fighting over the single RunningJob pid slot.
     if (startingJobRef.current === next.id) return;
     startingJobRef.current = next.id;
 
     updateJob(next.id, { status: "running", progress: { pct: 0, message: "Starting..." } });
-    void transcribeVideo(
+    const run = transcribeVideo(
       next.audioPath,
       { model: next.model, language: next.language, speakers: next.speakers, vocabulary: next.vocabulary },
       async (event: JobEvent) => {
@@ -592,8 +576,6 @@ export default function App() {
             )
           );
         } else if (event.type === "utterances") {
-          jobUnlistenRef.current?.();
-          jobUnlistenRef.current = undefined;
           if (event.data.length === 0) {
             updateJob(next.id, { status: "error", error: "No speech was detected in this file." });
             return;
@@ -607,16 +589,22 @@ export default function App() {
             durationSeconds: maxEnd(event.data),
             utterances: event.data,
           };
-          await saveTranscript(item);
-          updateJob(next.id, { status: "done", progress: { pct: 100, message: "Done" }, result: item });
+          try {
+            await saveTranscript(item);
+            updateJob(next.id, { status: "done", progress: { pct: 100, message: "Done" }, result: item });
+          } catch (err) {
+            updateJob(next.id, { status: "error", error: `Could not save transcript: ${String(err)}` });
+          }
         } else if (event.type === "error") {
-          jobUnlistenRef.current?.();
-          jobUnlistenRef.current = undefined;
           updateJob(next.id, { status: "error", error: event.message });
         }
       }
-    ).then((fn) => {
-      jobUnlistenRef.current = fn;
+    );
+    jobUnlistenRef.current = run.unlisten;
+    jobDoneRef.current = run.done;
+    void run.done.finally(() => {
+      if (jobUnlistenRef.current === run.unlisten) jobUnlistenRef.current = undefined;
+      if (jobDoneRef.current === run.done) jobDoneRef.current = undefined;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobs, settings, dbPath]);
@@ -778,11 +766,6 @@ function TranscribeTab({
     vocabulary: string[]
   ) => void;
 }) {
-  // Files picked/dropped but not yet queued - separate from `selectedFile`
-  // below, which is the single source file behind whatever *already-
-  // transcribed* item is currently open for editing. Once queued, progress
-  // lives in App-level job state (see the Jobs tab), not here - this
-  // component no longer runs a job itself, only starts one.
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [urlInput, setUrlInput] = useState("");
   const [importing, setImporting] = useState(false);
@@ -796,6 +779,8 @@ function TranscribeTab({
   const [recordLevel, setRecordLevel] = useState(0);
   const [recordError, setRecordError] = useState<string | null>(null);
   const recordUnlistenRef = useRef<(() => void) | undefined>(undefined);
+  const recordingRef = useRef(false);
+  const recordingAttemptRef = useRef(0);
 
   useEffect(() => {
     listAudioInputs()
@@ -804,19 +789,31 @@ function TranscribeTab({
         setInputId((current) => current || (list[0]?.id ?? ""));
       })
       .catch(() => setInputs([]));
-    return () => recordUnlistenRef.current?.();
+    return () => {
+      recordingAttemptRef.current += 1;
+      recordUnlistenRef.current?.();
+      if (recordingRef.current) void stopRecording();
+    };
   }, []);
 
   async function toggleRecording() {
     setRecordError(null);
     if (!recording) {
+      const attempt = ++recordingAttemptRef.current;
       try {
         setRecordElapsed(0);
         setRecordLevel(0);
-        recordUnlistenRef.current = await startRecording(inputId, (elapsed, level) => {
+        const unlisten = await startRecording(inputId, (elapsed, level) => {
           setRecordElapsed(elapsed);
           setRecordLevel(level);
         });
+        if (attempt !== recordingAttemptRef.current) {
+          unlisten();
+          await stopRecording().catch(() => undefined);
+          return;
+        }
+        recordUnlistenRef.current = unlisten;
+        recordingRef.current = true;
         setRecording(true);
       } catch (err) {
         setRecordError(String(err));
@@ -829,6 +826,7 @@ function TranscribeTab({
     } catch (err) {
       setRecordError(String(err));
     } finally {
+      recordingRef.current = false;
       recordUnlistenRef.current?.();
       recordUnlistenRef.current = undefined;
       setRecording(false);
@@ -849,16 +847,9 @@ function TranscribeTab({
   const [historyId, setHistoryId] = useState<string | null>(null);
   const [createdAt, setCreatedAt] = useState<string | null>(null);
   const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Called unconditionally here (not down in the result-view branch below) -
-  // TranscribeTab has an early return before that point, and a hook can't
-  // be called conditionally/after an early return.
+  const persistChainRef = useRef(Promise.resolve());
   const player = useAudioPlayer(selectedFile);
 
-  // Reopening a History item (or a just-finished job, via the Jobs tab's
-  // "View" button) lands here fully seeded, as if it had just finished
-  // transcribing - same editable/exportable result view, same persist-on-
-  // edit (keyed by the same historyId, so edits overwrite the existing
-  // entry rather than creating a new one).
   useEffect(() => {
     if (!initialItem) return;
     setSelectedFile(initialItem.audioPath);
@@ -908,17 +899,39 @@ function TranscribeTab({
   }, []);
 
   async function pickFile() {
-    const paths = await open({
-      multiple: true,
-      filters: [
-        {
-          name: "Media",
-          extensions: ["mp4", "mkv", "mov", "avi", "wav", "mp3", "m4a", "flac"],
-        },
-      ],
-    });
-    if (Array.isArray(paths)) setSelectedFiles(paths);
-    else if (typeof paths === "string") setSelectedFiles([paths]);
+    try {
+      const paths = await open({
+        multiple: true,
+        filters: [
+          {
+            name: "Media",
+            extensions: [
+              "mp4",
+              "mkv",
+              "mov",
+              "avi",
+              "webm",
+              "mpeg",
+              "mpg",
+              "m2ts",
+              "3gp",
+              "wav",
+              "mp3",
+              "m4a",
+              "flac",
+              "ogg",
+              "opus",
+              "aac",
+              "wma",
+            ],
+          },
+        ],
+      });
+      if (Array.isArray(paths)) setSelectedFiles(paths);
+      else if (typeof paths === "string") setSelectedFiles([paths]);
+    } catch (err) {
+      setImportError(`Could not choose media: ${String(err)}`);
+    }
   }
 
   async function importFromUrl() {
@@ -966,6 +979,15 @@ function TranscribeTab({
     await saveTranscript(item);
   }
 
+  function persistWithNotice(next: Utterance[]) {
+    persistChainRef.current = persistChainRef.current
+      .catch(() => undefined)
+      .then(() => persist(next))
+      .catch((err) => {
+        setError(`Could not save transcript changes: ${String(err)}`);
+      });
+  }
+
   function updateUtteranceText(index: number, text: string) {
     setUtterances((prev) => {
       if (!prev) return prev;
@@ -975,7 +997,7 @@ function TranscribeTab({
       // write - wait for a pause in typing rather than writing on every char.
       if (persistTimer.current) clearTimeout(persistTimer.current);
       persistTimer.current = setTimeout(() => {
-        void persist(next);
+        persistWithNotice(next);
       }, 800);
       return next;
     });
@@ -994,7 +1016,7 @@ function TranscribeTab({
         : `Re-labelled ${result.changed} line${result.changed === 1 ? "" : "s"} using your corrections.`
     );
     setUtterances(result.next);
-    void persist(result.next);
+    persistWithNotice(result.next);
   }
 
   function reassignLine(index: number, newSpeaker: string) {
@@ -1002,7 +1024,7 @@ function TranscribeTab({
       if (!prev) return prev;
       const next = [...prev];
       next[index] = { ...next[index], speaker: newSpeaker, locked: true };
-      void persist(next);
+      persistWithNotice(next);
       return next;
     });
   }
@@ -1014,7 +1036,7 @@ function TranscribeTab({
       next[index] = { ...next[index], note };
       if (persistTimer.current) clearTimeout(persistTimer.current);
       persistTimer.current = setTimeout(() => {
-        void persist(next);
+        persistWithNotice(next);
       }, 800);
       return next;
     });
@@ -1036,14 +1058,11 @@ function TranscribeTab({
       const first: Utterance = { ...u, text: u.text.slice(0, clamped).trim(), end: mid, emb: undefined };
       const second: Utterance = { ...u, text: u.text.slice(clamped).trim(), start: mid, note: undefined, emb: undefined };
       const next = [...prev.slice(0, index), first, second, ...prev.slice(index + 1)];
-      void persist(next);
+      persistWithNotice(next);
       return next;
     });
   }
 
-  // Joins this line with the next one (regardless of speaker - if a
-  // diarization boundary landed in a weird spot, not just a same-speaker
-  // segmentation split). Keeps this line's speaker for the merged result.
   function mergeWithNext(index: number) {
     setReassignIndex(null);
     setUtterances((prev) => {
@@ -1058,7 +1077,7 @@ function TranscribeTab({
         note: [a.note, b.note].filter(Boolean).join(" / ") || undefined,
       };
       const next = [...prev.slice(0, index), merged, ...prev.slice(index + 2)];
-      void persist(next);
+      persistWithNotice(next);
       return next;
     });
   }
@@ -1069,7 +1088,7 @@ function TranscribeTab({
     setUtterances((prev) => {
       if (!prev) return prev;
       const next = prev.filter((_, i) => i !== index);
-      void persist(next);
+      persistWithNotice(next);
       return next;
     });
   }
@@ -1078,8 +1097,6 @@ function TranscribeTab({
     // `enrolling` blocks starting a second rename while the first is still saving its voice.
     if (!renameTarget || !selectedFile || !utterances || enrolling) return;
     const oldLabel = renameTarget;
-    // Voiceprints of this speaker's lines, kept from when the transcript was made. Lines
-    // from transcripts made before voiceprints existed have none.
     const voiceprints = utterances
       .filter((u) => u.speaker === oldLabel && u.emb && u.emb.length > 0)
       .map((u) => u.emb as number[]);
@@ -1104,7 +1121,7 @@ function TranscribeTab({
 
     setUtterances((prev) => {
       const next = prev?.map((u) => (u.speaker === oldLabel ? { ...u, speaker: newName } : u)) ?? prev;
-      if (next) void persist(next);
+      if (next) persistWithNotice(next);
       return next;
     });
   }
@@ -1135,18 +1152,17 @@ function TranscribeTab({
   function resetToStart() {
     setUtterances(null);
     setSelectedFile(null);
+    setSelectedFiles([]);
     setError(null);
+    setNotice(null);
+    setImportError(null);
+    setImportStatus("");
     setSearch("");
     setHistoryId(null);
     setCreatedAt(null);
   }
 
   if (!utterances) {
-    // Not viewing/editing an already-transcribed item - show the file-
-    // picker/queue screen. (No "error" branch here anymore: `error` is now
-    // only ever set by edit-time actions below - rename/export - which are
-    // unreachable before `utterances` exists; job-start failures show up in
-    // the Jobs tab instead, since starting a job no longer happens here.)
     return (
       <div className="dropzone-wrap">
         <div style={{ textAlign: "center" }}>
@@ -1598,8 +1614,13 @@ function HistoryTab({ onOpenItem }: { onOpenItem: (item: HistoryItem) => void })
   }, []);
 
   async function handleDelete(id: string) {
-    await deleteTranscript(id);
-    setItems((prev) => prev?.filter((i) => i.id !== id) ?? prev);
+    if (!window.confirm("Delete this saved transcript? This can't be undone.")) return;
+    try {
+      await deleteTranscript(id);
+      setItems((prev) => prev?.filter((i) => i.id !== id) ?? prev);
+    } catch (err) {
+      setLoadError(`Could not delete this transcript: ${String(err)}`);
+    }
   }
 
   const q = search.trim().toLowerCase();

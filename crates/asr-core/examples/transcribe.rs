@@ -1,4 +1,3 @@
-//! Development CLI: transcribe <ffmpeg> <speech_model_dir> <speaker_model.onnx> <audio-or-video> [speakers]
 use asr_core::{audio, gigaam, models::{Quality, SpeechModel}, vad::VadOptions, Engine};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -9,7 +8,6 @@ fn ts(x: f64) -> String {
     format!("{}:{:05.2}", m as i64, x - m * 60.0)
 }
 
-// Experiment knobs: VAD_THRESHOLD, VAD_MIN_SPEECH_MS, VAD_PAD_MS, VAD_MIN_SILENCE_MS.
 fn vad_options() -> VadOptions {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok());
     let mut o = VadOptions::default();
@@ -33,7 +31,6 @@ fn main() -> anyhow::Result<()> {
 
     let t1 = Instant::now();
     let speech_dir = PathBuf::from(&args[1]);
-    // The model family is recognised from the files in the directory.
     let model = if speech_dir.join(gigaam::ENCODER_FILE).exists() {
         SpeechModel::Russian(Quality::Standard)
     } else {

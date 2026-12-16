@@ -24,6 +24,9 @@ first time you use a language, and, if you choose, to fetch the audio of a web l
 - **Get audio from a link** (via yt-dlp, downloaded on first use) and **record** a microphone or
   system audio.
 
+There is no telemetry, analytics, crash reporting, or automatic update check. See [Privacy](#privacy)
+for the network connections made when you explicitly use downloads or link import.
+
 ## Stack
 
 | Layer | Tech |
@@ -103,14 +106,29 @@ Installers land under `src-tauri/target/release/bundle/` (`msi/` and `nsis/` on 
 on macOS, `deb/` on Linux). Releases are built by `.github/workflows/build.yml` on every `v*`
 tag, and the workflow can also be started by hand from the Actions tab to test a build.
 
+Each platform's release artifacts include a `SHA256SUMS-<platform>.txt` file beside the installers.
+Verify the checksum for your download before installing it; on Linux/macOS use
+`shasum -a 256 -c SHA256SUMS-<platform>.txt` from the directory containing the artifact, and on
+Windows use `Get-FileHash` in PowerShell.
+
 A command-line tool for trying the engine without the app lives in
 `crates/asr-core/examples/transcribe.rs`.
+
+## Code signing
+
+Windows builds are not signed yet; free signing through the SignPath Foundation is being
+prepared. The policy, the team roles and the setup steps are in
+[docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
 
 ## Privacy
 
 Transcription, speaker separation and everything else happen on your machine; the audio never
 leaves it. Downloads go to Hugging Face (speech models), GitHub (the ffmpeg build used by
 releases, and the link downloader) and the sites whose links you paste.
+
+The app does not collect analytics, telemetry, crash reports, or usage information, and it does
+not check for updates automatically. Network access occurs only when you download speech models,
+use link import, or run a release build workflow on GitHub.
 
 ## Licenses
 

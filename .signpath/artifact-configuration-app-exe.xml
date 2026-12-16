@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration "app-exe": signs the application executable before it is
+  packaged into the installers. Paste this into the SignPath project (Artifact configurations >
+  New) with the slug "app-exe". See docs/CODE_SIGNING.md.
+
+  The workflow uploads src-tauri/target/release/video-transcriber.exe, which arrives as a zip
+  with that single file at its root. The product name and version are checked so every signed
+  build identifies itself as this project at the expected version.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true"/>
+  </parameters>
+  <zip-file>
+    <pe-file path="video-transcriber.exe" product-name="Transcriber" product-version="${version}">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

@@ -1,6 +1,6 @@
 [package]
 name = "video-transcriber"
-version = "0.1.0"
+version = "0.2.0"
 description = "A local, offline video/audio transcriber with speaker diarization"
 authors = ["SabrSMD"]
 edition = "2021"
@@ -30,9 +30,6 @@ sha2 = "0.10"
 ureq = "3"
 # "bundled" compiles SQLite from source into the binary - no system SQLite
 # library required, matching the app's no-external-dependencies philosophy.
-# Used only for speaker management (list/rename/delete rows in
-# speakers.db); voiceprint enrollment/matching during transcription still
-# goes through engine/voiceprint.py's own sqlite3 connection as before.
 rusqlite = { version = "0.32", features = ["bundled"] }
 cpal = "0.18.2"
 hound = "3.5.1"
@@ -45,7 +42,6 @@ lto = true
 opt-level = 3
 strip = true
 
-# The speech engine does real numeric work; keep it fast even in `tauri dev` debug builds.
 [profile.dev.package.asr-core]
 opt-level = 3
 [profile.dev.package.ort]

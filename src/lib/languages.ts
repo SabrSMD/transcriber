@@ -1,8 +1,5 @@
 import type { LanguageCode } from "../types";
 
-// Languages the built-in speech engines can transcribe. Russian has its own engine tuned for it
-// (GigaAM v3); every other language here is handled by Parakeet v3, which works out for itself
-// which of its European languages is being spoken.
 export const LANGUAGES: { code: LanguageCode; name: string }[] = [
   { code: "ru", name: "Russian" },
   { code: "en", name: "English" },

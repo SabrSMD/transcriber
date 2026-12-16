@@ -1,6 +1,6 @@
 [package]
 name = "asr-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native, Python-free speech recognition core (Silero VAD + GigaAM v3 via ONNX Runtime)"
 license = "MIT"

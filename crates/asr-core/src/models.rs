@@ -30,9 +30,7 @@ macro_rules! parakeet_url {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
-    /// int8-quantized speech model: ~227 MB, fastest, accuracy within noise of full precision.
     Standard,
-    /// full-precision fp32 speech model: ~893 MB.
     Maximum,
 }
 
@@ -99,7 +97,6 @@ const MAXIMUM: &[ModelFile] = &[
     },
 ];
 
-/// Parakeet TDT 0.6B v3 (int8): English and 24 other European languages, ~670 MB.
 const EUROPEAN: &[ModelFile] = &[
     ModelFile {
         url: parakeet_url!("encoder-model.int8.onnx"),
@@ -121,7 +118,6 @@ const EUROPEAN: &[ModelFile] = &[
     },
 ];
 
-/// WeSpeaker ResNet34-LM speaker-embedding model (CC-BY-4.0), shared by every speech model.
 const SPEAKER: &[ModelFile] = &[ModelFile {
     url: "https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM/resolve/6a61a1833ff2583aabeba044f5c8221f00b67ceb/onnx/model.onnx",
     local: "model.onnx",
@@ -129,6 +125,7 @@ const SPEAKER: &[ModelFile] = &[ModelFile {
     sha256: "3955447b0499dc9e0a4541a895df08b03c69098eba4e56c02b5603e9f7f4fcbb",
 }];
 const SPEAKER_DIR: &str = "speaker-wespeaker-resnet34";
+const VERIFIED_MARKER: &str = ".verified";
 
 impl Quality {
     pub fn files(self) -> &'static [ModelFile] {
@@ -146,12 +143,9 @@ impl Quality {
     }
 }
 
-/// Which speech-recognition model a job needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeechModel {
-    /// GigaAM v3, tuned for Russian.
     Russian(Quality),
-    /// Parakeet v3: English and the other European languages (detected automatically).
     European,
 }
 
@@ -170,18 +164,15 @@ impl SpeechModel {
         }
     }
 
-    /// Everything the app downloads for this model (speech + speaker models).
     pub fn total_bytes(self) -> u64 {
         self.files().iter().chain(SPEAKER).map(|f| f.size).sum()
     }
 }
 
-/// Where a speech model lives under the app's models root.
 pub fn model_dir(root: &Path, model: SpeechModel) -> PathBuf {
     root.join(model.dir_name())
 }
 
-/// Path of the speaker-embedding model.
 pub fn speaker_model_path(root: &Path) -> PathBuf {
     root.join(SPEAKER_DIR).join(SPEAKER[0].local)
 }
@@ -192,9 +183,38 @@ fn complete(dir: &Path, files: &[ModelFile]) -> bool {
         .all(|f| fs::metadata(dir.join(f.local)).map(|m| m.len() == f.size).unwrap_or(false))
 }
 
+fn marker_contents(files: &[ModelFile]) -> String {
+    files.iter().map(|f| format!("{} {}\n", f.local, f.sha256)).collect()
+}
+
+fn verified(dir: &Path, files: &[ModelFile]) -> bool {
+    fs::read_to_string(dir.join(VERIFIED_MARKER))
+        .map(|contents| contents == marker_contents(files))
+        .unwrap_or(false)
+}
+
+fn mark_verified(dir: &Path, files: &[ModelFile]) -> Result<()> {
+    let marker = dir.join(VERIFIED_MARKER);
+    let part = dir.join(format!("{VERIFIED_MARKER}.part"));
+    fs::write(&part, marker_contents(files))?;
+    if let Err(err) = fs::rename(&part, &marker) {
+        // Windows does not replace an existing file with rename, unlike Unix.
+        if marker.exists() {
+            fs::remove_file(&marker)?;
+            fs::rename(&part, &marker)?;
+        } else {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
 /// Cheap check (existence + size); the full checksum happens once, at download time.
 pub fn is_installed(root: &Path, model: SpeechModel) -> bool {
-    complete(&model_dir(root, model), model.files()) && complete(&root.join(SPEAKER_DIR), SPEAKER)
+    complete(&model_dir(root, model), model.files())
+        && verified(&model_dir(root, model), model.files())
+        && complete(&root.join(SPEAKER_DIR), SPEAKER)
+        && verified(&root.join(SPEAKER_DIR), SPEAKER)
 }
 
 #[derive(Debug, Clone)]
@@ -289,9 +309,6 @@ fn download_part(
     Ok(())
 }
 
-/// Downloads anything missing (the speech model, plus the speaker model) and returns
-/// the speech model directory. Resumes partial downloads, verifies every file against its pinned
-/// SHA-256, and stops promptly (keeping the partial file) when `cancel` is set.
 pub fn ensure(
     root: &Path,
     model: SpeechModel,
@@ -313,10 +330,19 @@ pub fn ensure(
     for (dir, file) in jobs {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let target = dir.join(file.local);
-        if fs::metadata(&target).map(|m| m.len() == file.size).unwrap_or(false) {
+        let directory_files = if dir == speech_dir.as_path() { model.files() } else { SPEAKER };
+        if complete(dir, directory_files) && verified(dir, directory_files) {
             done_before += file.size;
             on_progress(Progress { file: file.local, downloaded: done_before, total });
             continue;
+        }
+        if fs::metadata(&target).map(|m| m.len() == file.size).unwrap_or(false) {
+            if sha256_of(&target)? == file.sha256 {
+                done_before += file.size;
+                on_progress(Progress { file: file.local, downloaded: done_before, total });
+                continue;
+            }
+            let _ = fs::remove_file(&target);
         }
 
         let part = dir.join(format!("{}.part", file.local));
@@ -357,9 +383,18 @@ pub fn ensure(
             let _ = fs::remove_file(&part);
             bail!("{} failed its integrity check and was discarded; try again", file.local);
         }
-        fs::rename(&part, &target)?;
+        if let Err(err) = fs::rename(&part, &target) {
+            if target.exists() {
+                fs::remove_file(&target)?;
+                fs::rename(&part, &target)?;
+            } else {
+                return Err(err.into());
+            }
+        }
         done_before += file.size;
         on_progress(Progress { file: file.local, downloaded: done_before, total });
     }
+    mark_verified(&speech_dir, model.files())?;
+    mark_verified(&speaker_dir, SPEAKER)?;
     Ok(speech_dir)
 }

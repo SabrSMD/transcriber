@@ -4,6 +4,9 @@ name: Build
 # (crates/asr-core) compiled into the app itself, so the only sidecar is a static ffmpeg,
 # fetched here at a pinned release and checked against a pinned SHA-256 before it is bundled.
 # Sidecars use the target-triple naming Tauri's externalBin expects (see src-tauri/tauri.conf.json).
+#
+# Windows code signing (SignPath Foundation) switches on by itself once the repository variable
+# SIGNPATH_ORGANIZATION_ID is set; until then the Windows build is unsigned. See docs/CODE_SIGNING.md.
 
 on:
   push:
@@ -20,9 +23,28 @@ env:
   # https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1 (static builds, one per platform)
   FFMPEG_RELEASE: b6.1.1
 
+  CARGO_TERM_COLOR: always
+
 jobs:
+  test:
+    name: Test frontend and speech core
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build frontend
+        run: npm run build
+      - name: Test speech core
+        run: cargo test --manifest-path crates/asr-core/Cargo.toml
+
   build:
     name: Build (${{ matrix.name }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +56,7 @@ jobs:
             ffmpeg_asset: ffmpeg-win32-x64.gz
             ffmpeg_sha256: 8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77
             sha_cmd: sha256sum
+            checksum_name: SHA256SUMS-windows.txt
             bundles: |
               src-tauri/target/release/bundle/msi/*.msi
               src-tauri/target/release/bundle/nsis/*.exe
@@ -45,6 +68,7 @@ jobs:
             ffmpeg_asset: ffmpeg-darwin-arm64.gz
             ffmpeg_sha256: 8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa
             sha_cmd: shasum -a 256
+            checksum_name: SHA256SUMS-macos.txt
             bundles: |
               src-tauri/target/release/bundle/dmg/*.dmg
           # Built on 22.04 so the .deb also installs on older distributions.
@@ -55,9 +79,12 @@ jobs:
             ffmpeg_asset: ffmpeg-linux-x64.gz
             ffmpeg_sha256: bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa
             sha_cmd: sha256sum
+            checksum_name: SHA256SUMS-linux.txt
             bundles: |
               src-tauri/target/release/bundle/deb/*.deb
     runs-on: ${{ matrix.os }}
+    env:
+      SIGN: ${{ matrix.name == 'windows' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
     defaults:
       run:
         shell: bash
@@ -109,23 +136,118 @@ jobs:
         run: npm ci
 
       - name: Build Tauri app
+        if: env.SIGN != 'true'
         run: npm run tauri build
+
+      # ---- Windows, signed (SignPath). Only the NSIS installer is shipped when signing: Tauri
+      # ---- patches the app .exe in place with the installer type, which differs between NSIS and
+      # ---- MSI, and any patch after signing would invalidate the signature. Re-patching with the
+      # ---- same type is a no-op, so: package once (applies the patch), sign the .exe, package
+      # ---- again around the signed .exe, then sign the installer.
+      - name: Build app without packaging
+        if: env.SIGN == 'true'
+        run: npm run tauri build -- --no-bundle
+
+      - name: Package once to apply the installer-type patch to the app
+        if: env.SIGN == 'true'
+        run: npm run tauri bundle -- --bundles nsis
+
+      - name: Read app version
+        if: env.SIGN == 'true'
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned app
+        if: env.SIGN == 'true'
+        id: unsigned-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-app
+          path: src-tauri/target/release/video-transcriber.exe
+
+      - name: Sign app with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'transcriber' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: app-exe
+          github-artifact-id: ${{ steps.unsigned-app.outputs.artifact-id }}
+          parameters: |
+            version=${{ steps.version.outputs.version }}
+          wait-for-completion: true
+          output-artifact-directory: signed-app
+
+      - name: Package installer around the signed app
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item signed-app/video-transcriber.exe src-tauri/target/release/video-transcriber.exe -Force
+          npm run tauri bundle -- --bundles nsis
+          # The signature must survive packaging, or the installed program would be unsigned.
+          $status = (Get-AuthenticodeSignature src-tauri/target/release/video-transcriber.exe).Status
+          if ($status -ne 'Valid') { throw "App signature is $status after packaging" }
+          # Fixed name so the SignPath artifact configuration needs no wildcard.
+          New-Item -ItemType Directory -Force sign-installer | Out-Null
+          Copy-Item (Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe).FullName sign-installer/transcriber-setup.exe
+
+      - name: Upload unsigned installer
+        if: env.SIGN == 'true'
+        id: unsigned-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: sign-installer/transcriber-setup.exe
+
+      - name: Sign installer with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'transcriber' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Use the signed installer
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $target = (Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe).FullName
+          Copy-Item signed-installer/transcriber-setup.exe $target -Force
+          $status = (Get-AuthenticodeSignature $target).Status
+          if ($status -ne 'Valid') { throw "Installer signature is $status" }
 
       - name: Report bundle size
         env:
           BUNDLES: ${{ matrix.bundles }}
         run: |
           du -sh src-tauri/target/release/bundle/* || true
-          for pattern in $BUNDLES; do ls -l $pattern; done
+          for pattern in $BUNDLES; do ls -l $pattern || true; done
+
+      - name: Generate release checksums
+        run: |
+          find src-tauri/target/release/bundle -type f -print0 |
+            while IFS= read -r -d '' file; do ${{ matrix.sha_cmd }} "$file"; done |
+            sed 's#.*/##' > "${{ matrix.checksum_name }}"
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: transcriber-${{ matrix.name }}
-          path: ${{ matrix.bundles }}
+          path: |
+            ${{ matrix.bundles }}
+            ${{ matrix.checksum_name }}
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.bundles }}
+          files: |
+            ${{ matrix.bundles }}
+            ${{ matrix.checksum_name }}

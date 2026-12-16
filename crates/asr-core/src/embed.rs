@@ -1,5 +1,3 @@
-//! Speaker embeddings: WeSpeaker ResNet34-LM (CC-BY-4.0) via ONNX Runtime.
-//! The Kaldi-style filterbank front end is a small ONNX graph from `onnx-asr` (MIT).
 
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -10,7 +8,6 @@ use crate::ortx::{env, OrtResultExt};
 
 const FBANK_GRAPH: &[u8] = include_bytes!("../assets/wespeaker_fbank.onnx");
 pub const EMBEDDING_DIM: usize = 256;
-/// Shorter clips (under half a second) give unreliable voiceprints.
 pub const MIN_SAMPLES: usize = 8_000;
 
 pub struct Embedder {
@@ -37,7 +34,6 @@ impl Embedder {
         Ok(Self { fbank, model })
     }
 
-    /// Unit-length voiceprint for the given 16 kHz mono samples.
     pub fn embed(&mut self, wav: &[f32]) -> Result<Vec<f32>> {
         let wave = Tensor::from_array(([1usize, wav.len()], wav.to_vec())).ort()?;
         let lens = Tensor::from_array(([1usize], vec![wav.len() as i64])).ort()?;

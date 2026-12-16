@@ -2,25 +2,49 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { JobEvent } from "../types";
 
-async function runJob(
+function runJob(
   command: string,
   args: Record<string, unknown>,
   onEvent: (event: JobEvent) => void
-): Promise<UnlistenFn> {
-  const unlisten = await listen<JobEvent>("job-event", (e) => onEvent(e.payload));
-  try {
-    await invoke(command, args);
-  } catch (err) {
-    onEvent({ type: "error", message: String(err) });
-  }
-  return unlisten;
+): { done: Promise<void>; unlisten: () => void } {
+  let remove: UnlistenFn | undefined;
+  let cancelled = false;
+  const done = listen<JobEvent>("job-event", (e) => {
+    if (!cancelled) onEvent(e.payload);
+  })
+    .then(async (unlisten) => {
+      remove = unlisten;
+      if (cancelled) {
+        unlisten();
+        return;
+      }
+      try {
+        await invoke(command, args);
+      } catch (err) {
+        if (!cancelled) onEvent({ type: "error", message: String(err) });
+      } finally {
+        unlisten();
+        remove = undefined;
+      }
+    })
+    .catch((err) => {
+      if (!cancelled) onEvent({ type: "error", message: String(err) });
+    });
+  return {
+    done,
+    unlisten: () => {
+      cancelled = true;
+      remove?.();
+      remove = undefined;
+    },
+  };
 }
 
 export function transcribeVideo(
   audioPath: string,
   options: { model: string; language: string; speakers: number; vocabulary: string[] },
   onEvent: (event: JobEvent) => void
-): Promise<UnlistenFn> {
+): { done: Promise<void>; unlisten: () => void } {
   return runJob(
     "run_transcribe",
     {
@@ -38,8 +62,6 @@ export function cancelJob(): Promise<void> {
   return invoke("cancel_job");
 }
 
-// The voice library (speakers.db): named voiceprints that let later recordings recognise a
-// speaker automatically.
 export interface SavedSpeaker {
   name: string;
   // How many recorded lines this voice is built from.
@@ -50,8 +72,6 @@ export function listSpeakers(dbPath: string): Promise<SavedSpeaker[]> {
   return invoke("list_speakers", { dbPath });
 }
 
-// Teaches the library a voice from the voiceprints of lines that belong to `name`; resolves with
-// how many lines were used.
 export function enrollSpeaker(dbPath: string, name: string, embeddings: number[][]): Promise<number> {
   return invoke("enroll_speaker", { dbPath, name, embeddings });
 }

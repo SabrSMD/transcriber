@@ -31,6 +31,7 @@ const ASSET: &str = "yt-dlp_linux";
 pub struct ImportState {
     cancel: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
+    busy: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -82,7 +83,16 @@ fn fetch_downloader(dest: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&part, dest)?;
+    if let Err(err) = std::fs::rename(&part, dest) {
+        // Windows cannot replace an existing file with rename. The downloaded file has already
+        // passed its checksum, so replacing an older copy is safe here.
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+            std::fs::rename(&part, dest)?;
+        } else {
+            return Err(err.into());
+        }
+    }
     Ok(())
 }
 
@@ -120,7 +130,16 @@ fn run_import(app: &AppHandle, url: &str, browser: Option<&str>, cancel: &Atomic
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         bail!("Enter a web address starting with http:// or https://");
     }
+    {
+        let guard = slot.lock().map_err(|_| anyhow::anyhow!("state poisoned"))?;
+        if guard.is_some() {
+            bail!("A link download is already in progress.");
+        }
+    }
     let tool = ensure_downloader(app)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
     // One folder per download, so the finished file can be found without trusting printed text.
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
     let out_dir = app.path().app_data_dir().context("no app data directory")?.join("downloads").join(stamp.to_string());
@@ -154,6 +173,10 @@ fn run_import(app: &AppHandle, url: &str, browser: Option<&str>, cancel: &Atomic
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = command.spawn().context("could not start the download tool")?;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        bail!("cancelled");
+    }
     let stdout = child.stdout.take().context("no output from the download tool")?;
     let mut stderr = child.stderr.take().context("no error output from the download tool")?;
     *slot.lock().map_err(|_| anyhow::anyhow!("state poisoned"))? = Some(child);
@@ -212,12 +235,18 @@ fn run_import(app: &AppHandle, url: &str, browser: Option<&str>, cancel: &Atomic
 pub async fn download_url(app: AppHandle, state: tauri::State<'_, ImportState>, url: String, browser: Option<String>) -> Result<String, String> {
     let cancel = state.cancel.clone();
     let slot = state.child.clone();
+    let busy = state.busy.clone();
+    if busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Err("A link download is already in progress.".to_string());
+    }
     cancel.store(false, Ordering::SeqCst);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         run_import(&app, url.trim(), browser.as_deref().filter(|b| !b.is_empty()), &cancel, &slot).map_err(|e| format!("{e:#}"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string());
+    busy.store(false, Ordering::SeqCst);
+    result?
 }
 
 #[tauri::command]

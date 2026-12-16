@@ -7,15 +7,10 @@ export interface Utterance {
   // "off-screen") - never set by the engine, only ever edited here and
   // carried into the exported .xlsx's NOTES column.
   note?: string;
-  // Voiceprint of this line, produced by the engine. Used to re-label lines from the user's
-  // corrections; absent for very short lines and for transcripts made by older versions.
   emb?: number[];
   // True once the user assigned this line to a speaker by hand - treated as ground truth.
   locked?: boolean;
-  // Recogniser's mean confidence in this line (0..1).
   conf?: number;
-  // The line's words with start/end seconds and recogniser confidence. Only used while the
-  // line's text still equals these words joined (i.e. it has not been edited).
   words?: { w: string; s: number; e: number; p: number }[];
 }
 
@@ -24,7 +19,6 @@ export type JobEvent =
   | { type: "utterances"; pct: number; data: Utterance[] }
   | { type: "error"; message: string };
 
-// "standard" = int8-quantized speech model (~225 MB); "maximum" = full precision (~885 MB).
 export type ModelName = "standard" | "maximum";
 export type ThemeMode = "dark" | "light";
 

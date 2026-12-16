@@ -6,8 +6,6 @@ use std::sync::OnceLock;
 
 static ENV: OnceLock<Environment> = OnceLock::new();
 
-/// The single ONNX Runtime environment for this process. Telemetry is always disabled:
-/// the app promises fully offline operation.
 pub fn env() -> Result<Environment> {
     if let Some(env) = ENV.get() {
         return Ok(env.clone());

@@ -18,14 +18,6 @@ function meanVector(vectors: number[][]): number[] {
   return normalize(sum);
 }
 
-/**
- * Learns from the lines the user corrected by hand (`locked`) and re-labels every other line
- * with a voiceprint by nearest speaker (cosine similarity).
- *
- * A speaker the user has corrected is represented only by their corrected lines; a speaker they
- * haven't touched is represented by all lines currently carrying that label. Returns null when
- * there is nothing to learn from.
- */
 export function relabelFromCorrections(
   utterances: Utterance[]
 ): { next: Utterance[]; changed: number } | null {

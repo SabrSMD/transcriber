@@ -1,5 +1,3 @@
-//! Silero VAD (ONNX) speech segmentation. Port of the reference `onnx-asr` implementation
-//! (MIT, Ilya Stupakov) so results can be compared one-to-one against the Python prototype.
 
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -67,7 +65,6 @@ impl SileroVad {
         Ok(p)
     }
 
-    /// One speech probability per 512-sample hop.
     pub fn probabilities(&mut self, wav: &[f32]) -> Result<Vec<f32>> {
         let n = wav.len();
         let mut state = vec![0f32; 2 * 128];
@@ -142,7 +139,6 @@ impl SileroVad {
         out
     }
 
-    /// Speech segments as (start_sample, end_sample).
     pub fn segments(&mut self, wav: &[f32], opts: &VadOptions) -> Result<Vec<(usize, usize)>> {
         let probs = self.probabilities(wav)?;
         let raw = Self::find_segments(&probs, opts);

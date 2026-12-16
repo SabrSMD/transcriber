@@ -1,5 +1,3 @@
-//! GigaAM v3 (end-to-end RNN-T) via ONNX Runtime. Port of the reference `onnx-asr`
-//! implementation (MIT, Ilya Stupakov): same graphs, same greedy transducer decoding.
 
 use anyhow::{bail, Context, Result};
 use ort::session::Session;
@@ -64,11 +62,6 @@ pub fn detokenize(pieces: &[&str]) -> String {
     out
 }
 
-/// A list of words (character names, jargon) the recogniser should favour while decoding.
-///
-/// While a word is being spoken, any piece that keeps the partial word a prefix of a listed
-/// word gets a small boost to its score, so a name the model half-recognises is finished
-/// correctly. It only tips close calls: the probabilities reported to the user are unboosted.
 struct Hotwords {
     /// Every non-empty lowercase prefix of every listed word.
     prefixes: HashSet<String>,
@@ -198,7 +191,6 @@ impl GigaAm {
         Ok(logits.to_vec())
     }
 
-    /// Transcribes one speech segment (16 kHz mono f32, up to ~20-30 s).
     pub fn recognize(&mut self, wav: &[f32]) -> Result<Recognition> {
         if wav.is_empty() {
             return Ok(Recognition { text: String::new(), tokens: Vec::new() });

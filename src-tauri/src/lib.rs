@@ -13,18 +13,14 @@ pub struct Utterance {
     pub text: String,
     pub start: f64,
     pub end: f64,
-    /// Voiceprint of this line (unit vector), used to re-label lines from the user's corrections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emb: Option<Vec<f32>>,
-    /// Mean probability the recogniser gave this line's words (0..1); low = probably a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conf: Option<f32>,
-    /// The line's words with their own timing and confidence (absent once the text is edited).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<UtteranceWord>,
 }
 
-/// One word of a line: `w` text, `s`/`e` start/end seconds, `p` recogniser confidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UtteranceWord {
     pub w: String,
@@ -95,9 +91,26 @@ fn write_history_item(app: AppHandle, id: String, json: String) -> Result<(), St
     let dir = history_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(format!("{id}.json"));
-    let temp = dir.join(format!("{id}.json.tmp"));
+    // Include a high-resolution timestamp so concurrent writes from this process cannot share a
+    // temporary file before either one is renamed into place.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = dir.join(format!("{id}.json.{}.{}.tmp", std::process::id(), stamp));
     std::fs::write(&temp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, &target).map_err(|e| e.to_string())
+    if let Err(err) = std::fs::rename(&temp, &target) {
+        // std::fs::rename replaces an existing file on Unix but fails with AlreadyExists on
+        // Windows. Preserve the same overwrite behavior on every supported platform.
+        if target.exists() {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+            std::fs::rename(&temp, &target).map_err(|e| e.to_string())
+        } else {
+            Err(err.to_string())
+        }
+    } else {
+        Ok(())
+    }
 }
 
 #[tauri::command]

@@ -6,7 +6,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{DeviceId, FromSample, Sample, SampleFormat};
+use cpal::{DeviceId, FromSample, I24, Sample, SampleFormat, U24};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -105,6 +105,27 @@ fn build_stream(device: &cpal::Device, loopback: bool, tx: mpsc::Sender<Vec<f32>
         SampleFormat::I32 => {
             device.build_input_stream(config.into(), move |d: &[i32], _: &_| forward(&tx, channels, d), on_error, None)
         }
+        SampleFormat::I8 => {
+            device.build_input_stream(config.into(), move |d: &[i8], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::I24 => {
+            device.build_input_stream(config.into(), move |d: &[I24], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::I64 => {
+            device.build_input_stream(config.into(), move |d: &[i64], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::U8 => {
+            device.build_input_stream(config.into(), move |d: &[u8], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::U16 => {
+            device.build_input_stream(config.into(), move |d: &[u16], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::U24 => {
+            device.build_input_stream(config.into(), move |d: &[U24], _: &_| forward(&tx, channels, d), on_error, None)
+        }
+        SampleFormat::U32 => {
+            device.build_input_stream(config.into(), move |d: &[u32], _: &_| forward(&tx, channels, d), on_error, None)
+        }
         other => bail!("this audio device uses an unsupported sample format ({other})"),
     }
     .map_err(|e| anyhow!("{e}"))?;
@@ -120,7 +141,7 @@ fn record(app: &AppHandle, spec: &str, stop: &AtomicBool, ready: &mpsc::Sender<R
 
         let dir = app.path().app_data_dir().context("no app data directory")?.join("recordings");
         std::fs::create_dir_all(&dir)?;
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let path = dir.join(format!("Recording {stamp}.wav"));
         let writer = hound::WavWriter::create(
             &path,
@@ -137,6 +158,12 @@ fn record(app: &AppHandle, spec: &str, stop: &AtomicBool, ready: &mpsc::Sender<R
         }
     };
     let _ = ready.send(Ok(()));
+    if stop.load(Ordering::Relaxed) {
+        drop(stream);
+        writer.finalize()?;
+        let _ = std::fs::remove_file(&path);
+        bail!("recording stopped before the audio device was ready");
+    }
 
     let mut last_emit = Instant::now();
     let mut peak = 0f32;
@@ -179,10 +206,18 @@ pub fn start_recording(app: AppHandle, state: tauri::State<'_, RecorderState>, d
             *slot = Some(Session { stop, handle });
             Ok(())
         }
-        Ok(Err(message)) => Err(message),
+        Ok(Err(message)) => {
+            let _ = handle.join();
+            Err(message)
+        }
         Err(_) => {
             stop.store(true, Ordering::SeqCst);
-            Err("The audio device did not respond.".into())
+            // Do not join here: a platform audio API can block while opening a device, which
+            // would turn this startup timeout into an indefinite hang. The stop flag prevents a
+            // worker that becomes ready late from entering its recording loop; it will finalize
+            // its empty file and exit on its own.
+            drop(handle);
+            Err("The audio device did not respond within 10 seconds.".into())
         }
     }
 }

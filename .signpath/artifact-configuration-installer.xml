@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration "installer": signs the Windows installer. Paste this into the
+  SignPath project (Artifact configurations > New) with the slug "installer". See
+  docs/CODE_SIGNING.md.
+
+  The workflow renames the NSIS installer to a fixed name before uploading it, so no wildcard
+  is needed. Only the NSIS installer is shipped when signing is on (the MSI would require a
+  differently patched app executable, which would invalidate the app's signature).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="transcriber-setup.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

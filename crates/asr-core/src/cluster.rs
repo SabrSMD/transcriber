@@ -1,5 +1,3 @@
-//! Speaker assignment: k-means over voiceprints, decoded with Viterbi so that the dialogue-dash
-//! markers (a guaranteed speaker change) and ordinary turn continuity are respected.
 
 pub struct TurnInfo<'a> {
     pub embedding: Option<&'a [f32]>,
@@ -11,7 +9,6 @@ pub struct TurnInfo<'a> {
 const SWITCH_COST: f32 = 0.10;
 const VIOLATION_COST: f32 = 0.60;
 
-/// A sensible default number of speakers for `embedded` voiceprinted turns.
 pub fn auto_speaker_count(embedded: usize) -> usize {
     // A handful of lines (a clip, a voice note) is almost always one voice.
     if embedded < 4 {
@@ -105,7 +102,6 @@ pub fn assign_speakers(turns: &[TurnInfo], k: usize) -> Vec<usize> {
             state = back[i][state];
         }
 
-        // Re-estimate centroids from the voiceprinted turns.
         for (s, centroid) in centroids.iter_mut().enumerate() {
             let members: Vec<&[f32]> = embedded
                 .iter()

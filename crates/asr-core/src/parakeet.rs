@@ -1,6 +1,3 @@
-//! NVIDIA Parakeet TDT 0.6B v3 (25 European languages, with punctuation and capitalisation)
-//! via ONNX Runtime. Port of the reference `onnx-asr` implementation (MIT, Ilya Stupakov):
-//! same graphs, same greedy token-and-duration-transducer decoding.
 
 use anyhow::{bail, Context, Result};
 use ort::session::Session;
@@ -107,7 +104,6 @@ impl Parakeet {
         Ok(Step { logits: logits.to_vec(), h: h1.to_vec(), c: c1.to_vec() })
     }
 
-    /// Transcribes one speech segment (16 kHz mono f32, up to ~20-30 s).
     pub fn recognize(&mut self, wav: &[f32]) -> Result<Recognition> {
         if wav.is_empty() {
             return Ok(Recognition { text: String::new(), tokens: Vec::new() });

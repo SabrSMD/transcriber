@@ -1,6 +1,3 @@
-//! Native speech-recognition core: ffmpeg decode -> Silero VAD -> GigaAM v3 (Russian) or
-//! Parakeet v3 (English and other European languages) -> speaker turns -> voiceprints
-//! (WeSpeaker) -> speaker clustering.
 
 pub mod audio;
 pub mod cluster;
@@ -37,11 +34,8 @@ pub struct Turn {
     pub text: String,
     /// 0-based speaker index, numbered by first appearance.
     pub speaker: usize,
-    /// Unit-length voiceprint of this line (absent for lines too short to fingerprint).
     pub embedding: Option<Vec<f32>>,
-    /// Mean probability the recogniser gave this line's words (0..1); low = probably a guess.
     pub confidence: f32,
-    /// The line's words with their own timing and confidence.
     pub words: Vec<turns::Word>,
 }
 
@@ -66,7 +60,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Words (names, jargon) to favour while recognising Russian speech. An empty list clears it.
     pub fn set_vocabulary(&mut self, words: &[String]) {
         self.set_vocabulary_with(words, HOTWORD_START_BOOST, HOTWORD_CONTINUE_BOOST);
     }
@@ -86,10 +79,6 @@ impl Engine {
         Ok(Self { vad: vad::SileroVad::new()?, asr, embedder: embed::Embedder::load(speaker_model)? })
     }
 
-    /// Transcribes 16 kHz mono samples into speaker turns.
-    ///
-    /// `speakers`: number of distinct speakers to find (`None` = estimate). `on_progress`
-    /// receives 0.0..=1.0; set `cancel` to abort.
     pub fn transcribe(
         &mut self,
         wav: &[f32],
@@ -114,7 +103,6 @@ impl Engine {
             let recognition = self.asr.recognize(&wav[start..end])?;
             let (from, to) = (start as f64 / SAMPLE_RATE as f64, end as f64 / SAMPLE_RATE as f64);
             let segment_turns = match self.asr {
-                // GigaAM writes a dash at every change of speaker: use it to split the segment.
                 Recognizer::Russian(_) => turns::split_segment(from, to, &recognition.tokens),
                 Recognizer::European(_) => turns::whole_segment(from, to, &recognition.text, &recognition.tokens),
             };
@@ -125,7 +113,6 @@ impl Engine {
             on_progress(0.85 * (i + 1) as f32 / total);
         }
 
-        // Voiceprints.
         let mut embeddings: Vec<Option<Vec<f32>>> = Vec::with_capacity(raw.len());
         let count = raw.len().max(1) as f32;
         for (i, turn) in raw.iter().enumerate() {

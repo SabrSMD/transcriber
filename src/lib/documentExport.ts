@@ -38,7 +38,6 @@ export function exportToCsv(utterances: Utterance[]): Blob {
   return new Blob(["﻿", text, "\r\n"], { type: "text/csv" });
 }
 
-// Machine-readable: times in seconds. Voiceprints and editor flags are internal and left out.
 export function exportToJson(utterances: Utterance[], title: string): Blob {
   const data = {
     title,

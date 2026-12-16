@@ -1,5 +1,3 @@
-//! The voice library: named voiceprints kept between sessions (in `speakers.db`), so a speaker
-//! named once is recognised in later recordings. The maths lives in `asr_core::voiceprint`.
 
 use asr_core::voiceprint;
 use rusqlite::{params, Connection};
@@ -42,8 +40,6 @@ fn read_all(conn: &Connection) -> Result<Vec<(String, Vec<f32>, i64)>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// For each speaker index of a finished transcription, the library name they match (if any).
-/// Never fails the job: a missing or unreadable library just means nobody is recognised.
 pub fn name_speakers(db_path: &Path, turns: &[asr_core::Turn]) -> Vec<Option<String>> {
     let speaker_count = turns.iter().map(|t| t.speaker).max().map_or(0, |m| m + 1);
     let Some(path) = db_path.to_str() else { return vec![None; speaker_count] };
@@ -57,7 +53,6 @@ pub fn name_speakers(db_path: &Path, turns: &[asr_core::Turn]) -> Vec<Option<Str
 
     let centroids: Vec<Option<Vec<f32>>> = (0..speaker_count)
         .map(|speaker| {
-            // Very short lines make poor voiceprints; use lines of at least a second.
             let lines: Vec<&[f32]> = turns
                 .iter()
                 .filter(|t| t.speaker == speaker && t.end - t.start >= 1.0)
@@ -79,8 +74,6 @@ pub fn list_speakers(db_path: String) -> Result<Vec<SpeakerInfo>, String> {
     Ok(read_all(&conn)?.into_iter().map(|(name, _, samples)| SpeakerInfo { name, samples }).collect())
 }
 
-/// Teaches the library a voice: `embeddings` are the voiceprints of the lines the user says
-/// belong to `name`. Returns how many were used.
 #[tauri::command]
 pub fn enroll_speaker(db_path: String, name: String, embeddings: Vec<Vec<f32>>) -> Result<usize, String> {
     let name = name.trim().to_string();
